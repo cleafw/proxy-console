@@ -1,0 +1,19 @@
+{
+  "_about": "Antigravity 免 TUN 强制代理启动器配置。换机器 / 换安装路径只改本文件，不要改脚本。节点保障已改为实测驱动：preferredNodePattern 只是候选筛选关键字，留空=按列表顺序逐个实测；合格标准是经代理访问 www.google.com 返回 200 且不跳 .hk。",
+  "controllerUrl": "http://127.0.0.1:9097",
+  "configPath": "C:\\Users\\99081\\AppData\\Roaming\\io.github.clash-verge-rev.clash-verge-rev\\clash-verge.yaml",
+  "antigravityExe": "C:\\Users\\99081\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe",
+  "secretFallback": "set-your-secret",
+  "fallbackPort": 7998,
+  "noProxy": "127.0.0.1,localhost,::1,*.local",
+  "proxyBypassList": "127.0.0.1;localhost;::1;<local>",
+  "extraArgs": ["--disable-quic"],
+  "preferredNodePattern": "",
+  "ensureCleanNode": true,
+  "syncGroups": ["Flybit"],
+  "verifyUrls": [
+    "https://generativelanguage.googleapis.com",
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://oauth2.googleapis.com"
+  ]
+}
