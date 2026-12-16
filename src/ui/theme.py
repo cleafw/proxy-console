@@ -99,6 +99,16 @@ QMainWindow { background: %(BG)s; }
     font-size: 12px;
     padding: 6px;
 }
+#RuleEditor {
+    background: #0E1318;
+    border: 1px solid #2A333E;
+    border-radius: 9px;
+    color: %(TEXT)s;
+    font-family: Consolas, "Courier New";
+    font-size: 12px;
+    padding: 8px;
+}
+#RuleEditor:focus { border-color: %(ACCENT)s; }
 
 QTableWidget {
     background: #12171D;

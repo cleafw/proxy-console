@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
-"""只读检查：把分散在四处的状态汇总成 snapshot，并给出 issues。
+"""只读检查：把分散在各处的状态汇总成 snapshot，并给出 issues。
 
-四路端口：内核 /configs、config.yaml、WinINET 系统代理、HKCU 环境变量。
-任何一路不一致都可能导致「系统代理开关变灰」或「应用连不上」。
+覆盖：
+- 四路端口一致性：内核 /configs、config.yaml、WinINET 系统代理、HKCU 环境变量
+- 规则模式与全局扩展覆写：Script.js / Merge.yaml 持久化、内核实时前置规则、绕过列表冲突
+- 真实出口节点与 Google + Gemini 地区可用性实测
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
 import winreg
 
-from . import clash_api, paths
+from . import clash_api, override, paths
 
 CREATE_NO_WINDOW = 0x08000000  # pythonw 下不加它会为每个 tasklist/curl 闪一个黑框
+GEMINI_PROBE_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models"
+    "?key=AIzaSyInvalidKeyForRegionProbe"
+)
 
 
 def _read_config_yaml():
     info = {"exists": os.path.isfile(paths.CONFIG_YAML), "port": None, "ipv6": None,
-            "path": paths.CONFIG_YAML}
+            "mode": "", "path": paths.CONFIG_YAML}
     if not info["exists"]:
         return info
     try:
@@ -29,6 +36,8 @@ def _read_config_yaml():
                         pass
                 elif line.startswith("ipv6:"):
                     info["ipv6"] = line.split(":", 1)[1].strip().lower() == "true"
+                elif line.startswith("mode:"):
+                    info["mode"] = line.split(":", 1)[1].strip()
     except Exception:
         pass
     return info
@@ -51,7 +60,7 @@ def _read_verge_yaml_port():
 
 
 def _system_proxy():
-    out = {"enable": False, "server": "", "port": None}
+    out = {"enable": False, "server": "", "port": None, "override": ""}
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                              r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
@@ -63,9 +72,14 @@ def _system_proxy():
             server = winreg.QueryValueEx(key, "ProxyServer")[0] or ""
         except FileNotFoundError:
             server = ""
+        try:
+            proxy_override = winreg.QueryValueEx(key, "ProxyOverride")[0] or ""
+        except FileNotFoundError:
+            proxy_override = ""
         winreg.CloseKey(key)
         out["enable"] = bool(enable)
         out["server"] = server
+        out["override"] = proxy_override
         m = re.match(r"^(?:http=)?127\.0\.0\.1:(\d+)$", server)
         if m:
             out["port"] = int(m.group(1))
@@ -108,26 +122,100 @@ def _process_counts():
     return counts
 
 
-def region_test(port, timeout=10):
-    """经代理访问 google.com：200 且不跳 .hk 视为合格。"""
-    curl = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "curl.exe")
-    if not os.path.isfile(curl):
-        return {"ok": None, "code": 0, "redirect": "", "err": "未找到 curl.exe"}
+def _curl_probe_google(curl, proxy_url, timeout):
     try:
         proc = subprocess.run(
-            [curl, "-s", "-m", str(timeout), "-x", "http://127.0.0.1:%d" % port,
+            [curl, "-s", "-m", str(timeout), "-x", proxy_url,
              "-o", "NUL", "-w", "%{http_code}|%{redirect_url}",
              "https://www.google.com"],
-            capture_output=True, text=True, timeout=timeout + 5,
+            capture_output=True, text=True, timeout=timeout + 4,
             creationflags=CREATE_NO_WINDOW)
         code_text, _, redirect = (proc.stdout or "").strip().partition("|")
         code = int(code_text) if code_text.isdigit() else 0
-        return {"ok": code == 200, "code": code, "redirect": redirect, "err": ""}
+        hk = ".google.com.hk" in (redirect or "").lower()
+        return {"ok": code == 200 and not hk, "code": code, "redirect": redirect, "err": ""}
     except Exception as exc:
         return {"ok": False, "code": 0, "redirect": "", "err": str(exc)}
 
 
-def endpoint_test(port, url, timeout=10):
+def _curl_probe_gemini(curl, proxy_url, timeout):
+    """探测 Gemini API 与网页是否锁区（不依赖真实密钥）。
+
+    - 支持地区：API 返回 400 且含 API_KEY_INVALID；
+    - 锁区地区（如香港/大陆直连）：API 返回 User location is not supported 或 403，
+      或 gemini.google.com/app 302 跳转到 /faq。
+    """
+    try:
+        proc = subprocess.run(
+            [curl, "-s", "-m", str(timeout), "-x", proxy_url,
+             "-w", "\n__HTTP_CODE__:%{http_code}",
+             GEMINI_PROBE_URL],
+            capture_output=True, text=True, timeout=timeout + 4,
+            creationflags=CREATE_NO_WINDOW)
+        out = proc.stdout or ""
+        body, _, tail = out.rpartition("__HTTP_CODE__:")
+        code = int(tail.strip()) if tail.strip().isdigit() else 0
+        low = body.lower()
+        if "user location is not supported" in low or "failed_precondition" in low:
+            return {"ok": False, "restricted": True, "code": code, "detail": "Gemini API 判定地区不支持"}
+        if "api_key_invalid" in low or "api key not valid" in low:
+            # 再核对网页端 /app 是否跳 /faq
+            web = subprocess.run(
+                [curl, "-s", "-m", str(timeout), "-x", proxy_url,
+                 "-o", "NUL", "-w", "%{http_code}|%{redirect_url}",
+                 "https://gemini.google.com/app"],
+                capture_output=True, text=True, timeout=timeout + 4,
+                creationflags=CREATE_NO_WINDOW)
+            wcode_s, _, wredir = (web.stdout or "").strip().partition("|")
+            wcode = int(wcode_s) if wcode_s.isdigit() else 0
+            if "/faq" in (wredir or "").lower():
+                return {"ok": False, "restricted": True, "code": wcode, "detail": "Gemini 网页跳 /faq（锁区）"}
+            return {"ok": True, "restricted": False, "code": 200, "detail": "Gemini 可用"}
+        if code == 403:
+            return {"ok": False, "restricted": True, "code": 403, "detail": "Gemini HTTP 403（地区受限）"}
+        return {"ok": False, "restricted": False, "code": code, "detail": "Gemini 探测超时或不可达"}
+    except Exception as exc:
+        return {"ok": False, "restricted": False, "code": 0, "detail": str(exc)}
+
+
+def region_test(port, timeout=7):
+    """经代理并发实测 Google 与 Gemini 地区可用性。"""
+    curl = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "curl.exe")
+    if not os.path.isfile(curl):
+        return {
+            "ok": None, "google_ok": None, "gemini_ok": None, "gemini_restricted": False,
+            "code": 0, "redirect": "", "err": "未找到 curl.exe", "detail": "未找到 curl.exe",
+        }
+    proxy_url = "http://127.0.0.1:%d" % int(port)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fg = pool.submit(_curl_probe_google, curl, proxy_url, timeout)
+        fm = pool.submit(_curl_probe_gemini, curl, proxy_url, timeout)
+        g_res = fg.result()
+        m_res = fm.result()
+
+    both_ok = bool(g_res["ok"] and m_res["ok"])
+    if both_ok:
+        detail = "Google 200 · Gemini 可用"
+    elif m_res["restricted"]:
+        detail = m_res["detail"]
+    elif g_res["code"] in (301, 302, 303, 307, 308):
+        detail = "Google 跳转受限地区 (%s)" % g_res["redirect"]
+    else:
+        detail = g_res["err"] or m_res["detail"] or ("HTTP %s" % g_res["code"])
+
+    return {
+        "ok": both_ok,
+        "google_ok": g_res["ok"],
+        "gemini_ok": m_res["ok"],
+        "gemini_restricted": bool(m_res["restricted"]),
+        "code": g_res["code"],
+        "redirect": g_res["redirect"],
+        "err": g_res["err"],
+        "detail": detail,
+    }
+
+
+def endpoint_test(port, url, timeout=8):
     curl = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "curl.exe")
     if not os.path.isfile(curl):
         return 0
@@ -135,7 +223,7 @@ def endpoint_test(port, url, timeout=10):
         proc = subprocess.run(
             [curl, "-s", "-m", str(timeout), "-x", "http://127.0.0.1:%d" % port,
              "-o", "NUL", "-w", "%{http_code}", url],
-            capture_output=True, text=True, timeout=timeout + 5,
+            capture_output=True, text=True, timeout=timeout + 4,
             creationflags=CREATE_NO_WINDOW)
         text = (proc.stdout or "").strip()
         return int(text) if text.isdigit() else 0
@@ -145,32 +233,56 @@ def endpoint_test(port, url, timeout=10):
 
 def snapshot(deep=False):
     """汇总当前状态。deep=True 时额外做节点实测与端点探测（较慢）。"""
+    sysproxy = _system_proxy()
+    env = _env_vars()
     snap = {
         "kernel": None,
         "config": _read_config_yaml(),
         "verge_port": _read_verge_yaml_port(),
-        "sysproxy": _system_proxy(),
-        "env": _env_vars(),
+        "sysproxy": sysproxy,
+        "env": env,
         "procs": _process_counts(),
+        "override": None,
         "region": None,
         "endpoints": {},
         "issues": [],
         "target": paths.DEFAULT_PORT,
     }
+
+    proxies_map = None
+    kernel_rules = None
     try:
         cfg = clash_api.configs()
-        now = clash_api.proxy("GLOBAL").get("now", "")
+        proxies_map = clash_api.proxies().get("proxies") or {}
+        kernel_rules = clash_api.rules()
+        mode = cfg.get("mode", "") or "rule"
+        routing = clash_api.detect_routing_groups(proxies_map)
+        active_group = "GLOBAL" if mode == "global" else routing["primary"]
+        effective_node = clash_api.resolve_exit_node(active_group, proxies_map)
+        global_node = clash_api.resolve_exit_node("GLOBAL", proxies_map)
         snap["kernel"] = {
             "ok": True,
             "port": int(cfg.get("mixed-port") or 0),
-            "mode": cfg.get("mode", ""),
+            "mode": mode,
             "ipv6": bool(cfg.get("ipv6")),
             "tun": bool((cfg.get("tun") or {}).get("enable")),
-            "node": now,
+            "group": active_group,
+            "node": effective_node,
+            "global_node": global_node,
         }
     except Exception as exc:
-        snap["kernel"] = {"ok": False, "err": str(exc), "port": 0, "mode": "",
-                          "ipv6": None, "tun": None, "node": ""}
+        snap["kernel"] = {
+            "ok": False, "err": str(exc), "port": 0, "mode": "",
+            "ipv6": None, "tun": None, "group": "", "node": "", "global_node": "",
+        }
+
+    snap["override"] = override.inspect_status(
+        kernel_ok=snap["kernel"]["ok"],
+        proxies_map=proxies_map,
+        kernel_rules=kernel_rules,
+        proxy_override_str=sysproxy.get("override", ""),
+        no_proxy_str=env.get("NO_PROXY", ""),
+    )
 
     port = snap["kernel"]["port"] or paths.DEFAULT_PORT
     if deep and snap["kernel"]["ok"]:
@@ -192,6 +304,7 @@ def _evaluate(snap):
     cfg = snap["config"]
     sysproxy = snap["sysproxy"]
     env = snap["env"]
+    ov = snap.get("override") or {}
 
     if not k["ok"]:
         issues.append(_issue("fail", "内核", "内核 API 不可达：%s" % k.get("err", ""),
@@ -224,7 +337,31 @@ def _evaluate(snap):
         issues.append(_issue("warn", "环境变量", "HTTP_PROXY 未设置或格式异常",
                              "一键修复：写入代理环境变量"))
 
-    # 4) ipv6 / TUN
+    # 4) 全局扩展覆写与规则模式保障
+    ov_settings = ov.get("settings") or {}
+    if ov.get("bypass_conflicts"):
+        issues.append(_issue("fail", "绕过冲突", ov["bypass_conflicts"][0],
+                             "从系统代理绕过设置或 NO_PROXY 中移除该域名"))
+    if ov.get("merge_has_broken_key"):
+        issues.append(_issue("warn", "全局覆写",
+                             "Merge.yaml 存在失效的 prepend-rules 字段（Clash Verge 2.5+ 不合并该字段）",
+                             "一键修复或在「覆写」页保存并重载内核"))
+    if ov_settings.get("enabled", True):
+        if k.get("mode") == "rule" and not ov.get("all_active"):
+            issues.append(_issue(
+                "fail", "规则模式",
+                "强制代理规则未完整生效（%d/%d 条生效），Gemini / Google 可能直连或分流异常"
+                % (ov.get("active_rules", 0), ov.get("total_rules", 0)),
+                "一键修复或在「覆写」页点击「保存覆写并立即重载内核」",
+            ))
+        elif not ov.get("script_managed"):
+            issues.append(_issue(
+                "warn", "全局覆写",
+                "全局 Script.js 尚未写入持久化强制规则（订阅更新后前置规则可能丢失）",
+                "一键修复或在「覆写」页保存全局覆写",
+            ))
+
+    # 5) ipv6 / TUN
     if k["ipv6"]:
         issues.append(_issue("warn", "ipv6", "内核 ipv6=true，Go 进程可能直连泄露本机 IP",
                              "一键修复：关闭 ipv6"))
@@ -232,40 +369,81 @@ def _evaluate(snap):
         issues.append(_issue("warn", "TUN", "TUN 已开启，会与 UU 远程等 P2P 冲突",
                              "在 Clash Verge 关闭虚拟网卡模式"))
 
-    # 5) 出口节点
+    # 6) 出口节点与 Gemini 地区限制
     if snap.get("region") is not None:
         region = snap["region"]
         if region["ok"] is True:
             pass
+        elif region.get("gemini_restricted"):
+            issues.append(_issue("fail", "Gemini 锁区",
+                                 "当前出口（%s）不支持 Gemini：%s"
+                                 % (k.get("node") or "未知", region.get("detail", "")),
+                                 "在「节点」页实测并切换到美 / 日 / 新 / 台合格节点"))
         elif region["code"] in (301, 302, 303, 307, 308):
             issues.append(_issue("fail", "节点", "出口被判受限地区（跳转 %s）" % region["redirect"],
-                                 "在节点页切换到实测合格的节点"))
+                                 "在「节点」页切换到实测合格的节点"))
         elif region["ok"] is False:
-            issues.append(_issue("fail", "节点", "经代理访问 google.com 失败（%s）"
-                                 % (region["err"] or "HTTP %s" % region["code"]),
-                                 "检查节点是否可用，或一键修复端口后重试"))
+            issues.append(_issue("fail", "节点", "经代理实测失败（%s）"
+                                 % (region.get("detail") or region["err"] or "HTTP %s" % region["code"]),
+                                 "检查节点是否可用，或一键修复后重试"))
 
-    # 6) 进程
+    # 7) 进程
     if snap["procs"]["antigravity"] > 0 and snap["procs"]["language_server"] > 0:
         issues.append(_issue("info", "进程",
-                             "Antigravity 正在运行（%d 个进程），新配置只在重启后生效"
+                             "Antigravity 正在运行（%d 个进程），新启动参数只在重启后生效"
                              % snap["procs"]["antigravity"],
-                             "如需应用新配置，先退出再启动"))
+                             "如需应用新启动参数，先退出再启动"))
 
 
 def diagnose_items(snap):
     """把 snapshot 转成诊断页的逐项清单。"""
     items = []
     k = snap["kernel"]
-    items.append(("内核 API", k["ok"], "端口 %s · %s" % (k.get("port"), k.get("mode")) if k["ok"] else k.get("err", "")))
+    ov = snap.get("override") or {}
+    items.append((
+        "内核 API 与模式",
+        k["ok"],
+        "端口 %s · 模式 %s · 出口组 %s (%s)" % (
+            k.get("port"), k.get("mode"), k.get("group") or "—", k.get("node") or "—"
+        ) if k["ok"] else k.get("err", ""),
+    ))
     cfg = snap["config"]
     items.append(("config.yaml 端口", bool(cfg.get("port")), str(cfg.get("port")) if cfg.get("port") else "未读到"))
-    items.append(("系统代理", snap["sysproxy"]["enable"], snap["sysproxy"]["server"] or "未设置"))
+
+    override_cnt = len([x for x in (snap["sysproxy"].get("override") or "").split(";") if x.strip()])
+    items.append((
+        "系统代理 WinINET",
+        snap["sysproxy"]["enable"],
+        "%s（保留 %d 项绕过规则）" % (snap["sysproxy"]["server"] or "未设置", override_cnt),
+    ))
     env_port = _env_port(snap["env"].get("HTTP_PROXY"))
     items.append(("环境变量端口", bool(env_port), str(env_port) if env_port else "未设置"))
+
+    if ov:
+        persist_ok = bool(ov.get("script_managed")) and not bool(ov.get("merge_has_broken_key"))
+        items.append((
+            "全局扩展覆写文件",
+            persist_ok,
+            "Script.js + Merge.yaml 已同步" if persist_ok else "未同步或含旧版失效 prepend-rules",
+        ))
+        rules_ok = bool(ov.get("all_active"))
+        items.append((
+            "内核强制代理规则",
+            rules_ok,
+            "%d/%d 条生效 → 目标组「%s」" % (
+                ov.get("active_rules", 0), ov.get("total_rules", 0), ov.get("target_group") or "—"
+            ),
+        ))
+        conflicts = ov.get("bypass_conflicts") or []
+        items.append((
+            "绕过列表冲突检查",
+            len(conflicts) == 0,
+            "无冲突（强制代理域名未被误绕过）" if not conflicts else "；".join(conflicts),
+        ))
+
     items.append(("ipv6", not bool(k.get("ipv6")), "已关闭" if not k.get("ipv6") else "开启（有泄露风险）"))
     items.append(("TUN", not bool(k.get("tun")), "已关闭" if not k.get("tun") else "开启"))
     if snap.get("region") is not None:
         r = snap["region"]
-        items.append(("出口地区", r["ok"] is True, "HTTP %s %s" % (r["code"], r["redirect"] or "")))
+        items.append(("Google & Gemini 实测", r["ok"] is True, r.get("detail") or ("HTTP %s" % r["code"])))
     return items

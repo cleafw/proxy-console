@@ -1,7 +1,7 @@
-# Stories｜网络代理控制台
+# Stories｜Proxy Console
 
-- 版本：1.0
-- 日期：2026-12-10
+- 版本：1.1
+- 日期：2026-12-16
 - 角色：BMAD · Scrum Master
 
 > 每个 Story 的验收标准用 Given / When / Then 表述，可直接转成手工测试步骤。

@@ -21,12 +21,18 @@ os.makedirs(OUT, exist_ok=True)
 app = QApplication([])
 app.setStyleSheet(theme.QSS)
 window = MainWindow()
-window.resize(1140, 760)
+window.resize(1160, 780)
 window.show()
 
 
 def shot_overview():
     window.grab().save(os.path.join(OUT, "preview_overview.png"))
+    window._switch("override")
+    QTimer.singleShot(800, shot_override)
+
+
+def shot_override():
+    window.grab().save(os.path.join(OUT, "preview_override.png"))
     window._switch("nodes")
     QTimer.singleShot(1500, shot_nodes)
 
@@ -43,5 +49,5 @@ def shot_settings():
     app.quit()
 
 
-QTimer.singleShot(3500, shot_overview)
+QTimer.singleShot(3000, shot_overview)
 app.exec_()

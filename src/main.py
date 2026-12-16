@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
-"""入口：网络代理控制台。"""
+"""Entry point: Proxy Console."""
 import os
 import sys
-import time
-import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -20,7 +18,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
-    app.setApplicationName("网络代理控制台")
+    app.setApplicationName(paths.APP_NAME)
     app.setStyleSheet(theme.QSS)
     app.setFont(QFont("Microsoft YaHei UI", 9))
     if os.path.isfile(paths.ICON):

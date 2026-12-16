@@ -1,7 +1,7 @@
-# PRD｜网络代理控制台
+# PRD｜Proxy Console
 
-- 版本：1.0
-- 日期：2026-12-10
+- 版本：1.1
+- 日期：2026-12-16
 - 状态：Approved
 - 角色：BMAD · Analyst / PM
 
@@ -45,11 +45,12 @@
 | FR-3 | 一键修复：端口同步（PATCH + 写 `config.yaml`）、关闭 ipv6、开启系统代理、重设环境变量 | P0 |
 | FR-4 | 启动 Antigravity：注入 8 个代理变量 + `--proxy-server` + `--disable-quic`，bypass 可配 | P0 |
 | FR-5 | 端口管理：查看/修改混合端口，改动同时落 `config.yaml` 与内核 | P1 |
-| FR-6 | 节点管理：列出节点、实测 `google.com` 合格性、一键切换（同步 GLOBAL 与订阅组） | P1 |
-| FR-7 | 诊断报告：逐项 Pass/Warn/Fail，可一键复制 | P1 |
-| FR-8 | 系统代理开关：开/关 WinINET，显示真实状态（不是配置里的值） | P1 |
+| FR-6 | 节点管理：列出节点、实测延迟及 Google + Gemini 地区可用性、多组同步切换（自动识别订阅主组与 AI/Google 组，不动直连组） | P1 |
+| FR-7 | 诊断报告：逐项 Pass/Warn/Fail（含全局覆写、绕过冲突、Gemini 锁区），可一键复制 | P1 |
+| FR-8 | 系统代理开关：开/关 WinINET（只读保护原有 `ProxyOverride` 绕过列表），显示真实状态 | P1 |
 | FR-9 | 运行日志：窗口内滚动显示每个动作与结果 | P2 |
-| FR-10 | 设置：窗口置顶、打开即诊断、默认 bypass、打开备份目录 | P2 |
+| FR-10 | 设置：混合端口、代理环境变量重设与清理 | P2 |
+| FR-11 | 全局扩展覆写与规则模式保障：可视化编辑强制走代理域名，写入 `Script.js` + `Merge.yaml` 跨订阅持久化，并热重载内核即时生效 | P0 |
 
 ## 5. 非功能需求
 

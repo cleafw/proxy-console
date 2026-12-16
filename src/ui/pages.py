@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
-"""五个页面：总览 / 启动 / 节点 / 设置 / 诊断。"""
+"""六个页面：总览 / 覆写 / 节点 / 启动 / 设置 / 诊断。"""
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
-from core import actions, checks, clash_api, paths
+from core import actions, checks, clash_api, override, paths
 from . import theme
-from .widgets import Card, LogView, StatTile, button
+from .widgets import Badge, Card, LogView, StatTile, button
 
 _EMOJI_RE = re.compile("[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
@@ -28,9 +28,9 @@ _NOT_NODE = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
 _NOT_NODE_HINTS = ("到期时间", "已用：", "剩余", "套餐", "流量", "官网")
 
 
-def _is_node(name):
-    """过滤 GLOBAL 组里混入的内置策略与订阅信息行。"""
-    if name in _NOT_NODE:
+def _is_node(name, selector_names=()):
+    """过滤 GLOBAL 组里混入的策略组、内置策略与订阅信息行。"""
+    if name in _NOT_NODE or name in selector_names:
         return False
     return not any(hint in name for hint in _NOT_NODE_HINTS)
 
@@ -62,7 +62,6 @@ def _env_port(value):
     return None
 
 
-# 每一路端口「谁在读 / 指错会怎样」，显示在端口表的「作用」列与悬停提示里
 PORT_ROLES = {
     "内核 /configs": (
         "基准",
@@ -73,12 +72,12 @@ PORT_ROLES = {
         "Clash Verge 重启时读这里。不一致会在重启后回到旧端口，导致再次错配。",
     ),
     "系统代理 WinINET": (
-        "浏览器 / 微信",
-        "大多数桌面软件只认系统代理。这里指错，这些软件就上不了网。",
+        "浏览器 / 桌面应用",
+        "大多数桌面软件走系统代理，同时遵循你设置的代理绕过列表（ProxyOverride）。",
     ),
     "环境变量 HTTP_PROXY": (
-        "Antigravity",
-        "Antigravity 的 Go 进程只读环境变量，不读系统代理。这里指错会报网络错误。",
+        "命令行 / Antigravity",
+        "Antigravity 的后台进程与 CLI 工具读环境变量。这里指错会报网络错误。",
     ),
 }
 
@@ -95,6 +94,7 @@ class OverviewPage(QWidget):
         self.banner.setObjectName("BannerOk")
         bl = QHBoxLayout(self.banner)
         bl.setContentsMargins(18, 14, 18, 14)
+        bl.setSpacing(10)
         left = QVBoxLayout()
         left.setSpacing(3)
         self.banner_title = QLabel("正在读取状态…")
@@ -104,6 +104,11 @@ class OverviewPage(QWidget):
         left.addWidget(self.banner_title)
         left.addWidget(self.banner_sub)
         bl.addLayout(left, 1)
+
+        self.btn_mode = button("切到规则模式")
+        self.btn_mode.clicked.connect(self._toggle_mode)
+        bl.addWidget(self.btn_mode)
+
         self.btn_repair = button("一键修复", "primary")
         self.btn_repair.clicked.connect(self._repair)
         bl.addWidget(self.btn_repair)
@@ -111,8 +116,8 @@ class OverviewPage(QWidget):
 
         grid = QHBoxLayout()
         grid.setSpacing(12)
-        self.tile_port = StatTile("Clash 混合端口", "—")
-        self.tile_node = StatTile("出口节点", "—")
+        self.tile_port = StatTile("Clash 端口与模式", "—")
+        self.tile_node = StatTile("生效出口节点", "—")
         self.tile_proxy = StatTile("系统代理", "—")
         self.tile_proc = StatTile("目标程序", "—")
         for tile in (self.tile_port, self.tile_node, self.tile_proxy, self.tile_proc):
@@ -125,7 +130,7 @@ class OverviewPage(QWidget):
         self.port_table = _table(["来源", "端口", "状态", "作用 / 谁在读"], stretch=3)
         self.port_table.setMinimumHeight(168)
         port_card.box().addWidget(self.port_table)
-        tip = QLabel("四路必须一致：任一路指错，读它的程序就上不了网。悬停可看详细说明。")
+        tip = QLabel("四路端口一致 + 全局扩展覆写生效，即可在「规则模式」下国内直连、Gemini / Antigravity 稳定走代理。")
         tip.setObjectName("PageHint")
         tip.setWordWrap(True)
         port_card.box().addWidget(tip)
@@ -139,14 +144,26 @@ class OverviewPage(QWidget):
         body.addWidget(issue_card, 2)
         root.addLayout(body, 1)
 
+    def _toggle_mode(self):
+        cur = (self.app.snap.get("kernel", {}).get("mode") or "rule").lower()
+        target_mode = "global" if cur == "rule" else "rule"
+        self.btn_mode.setEnabled(False)
+
+        def done(result):
+            ok, msg = result
+            self.btn_mode.setEnabled(True)
+            self.app.log(("✔ " if ok else "✘ ") + msg)
+            self.app.refresh(deep=True)
+
+        self.app.run_task(lambda: actions.set_clash_mode(target_mode), done)
+
     def _repair(self):
         port = int(getattr(self.app, "target_port", paths.DEFAULT_PORT))
         self.btn_repair.setEnabled(False)
         self.btn_repair.setText("修复中…")
 
         def work():
-            logs, ok = actions.repair(port)
-            return logs, ok
+            return actions.repair(port)
 
         def done(result):
             logs, ok = result
@@ -154,7 +171,7 @@ class OverviewPage(QWidget):
             self.btn_repair.setText("一键修复")
             for line in logs:
                 self.app.log(line)
-            self.app.refresh()
+            self.app.refresh(deep=True)
             if not ok:
                 QMessageBox.warning(self, "部分失败", "\n".join(logs))
 
@@ -162,9 +179,14 @@ class OverviewPage(QWidget):
 
     def update_state(self, snap):
         kernel = snap["kernel"]
+        ov = snap.get("override") or {}
         issues = snap["issues"]
         fails = [i for i in issues if i["level"] == "fail"]
         warns = [i for i in issues if i["level"] == "warn"]
+
+        cur_mode = (kernel.get("mode") or "rule").lower()
+        self.btn_mode.setVisible(bool(kernel.get("ok")))
+        self.btn_mode.setText("切到全局模式" if cur_mode == "rule" else "切到规则模式（推荐）")
 
         if not kernel["ok"]:
             style, title = "BannerBad", "内核不可达"
@@ -179,25 +201,35 @@ class OverviewPage(QWidget):
             sub = warns[0]["msg"]
         else:
             style = "BannerOk"
-            title = "链路就绪"
-            sub = "四路端口一致，代理可用"
+            mode_cn = "规则模式（国内直连 + 强制规则走代理）" if cur_mode == "rule" else "全局模式"
+            title = "链路就绪 · " + mode_cn
+            sub = "四路端口一致，%d 条强制代理规则已在内核生效" % ov.get("active_rules", 0)
         self.banner.setObjectName(style)
         self.banner.style().unpolish(self.banner)
         self.banner.style().polish(self.banner)
         self.banner_title.setText(title)
         self.banner_sub.setText(sub)
 
+        rule_stat = "覆写 %d/%d" % (ov.get("active_rules", 0), ov.get("total_rules", 0))
         self.tile_port.set(
             kernel.get("port") or "—",
-            "%s · ipv6 %s · TUN %s" % (
-                kernel.get("mode", "") or "—",
-                "开（有泄露风险）" if kernel.get("ipv6") else "关",
-                "开" if kernel.get("tun") else "关",
+            "%s · %s · ipv6 %s" % (
+                "规则模式" if cur_mode == "rule" else (cur_mode or "—"),
+                rule_stat,
+                "开(风险)" if kernel.get("ipv6") else "关",
             ),
         )
-        self.tile_node.set(pretty(kernel.get("node") or "—"), "可在「节点」页实测并切换")
+        grp = pretty(kernel.get("group") or "GLOBAL")
+        self.tile_node.set(
+            pretty(kernel.get("node") or "—"),
+            "分组 %s · 可在「节点」页实测切换" % grp,
+        )
         sysproxy = snap["sysproxy"]
-        self.tile_proxy.set("开" if sysproxy["enable"] else "关", sysproxy["server"] or "未设置")
+        bypass_cnt = len([x for x in (sysproxy.get("override") or "").split(";") if x.strip()])
+        self.tile_proxy.set(
+            "开" if sysproxy["enable"] else "关",
+            "%s · 绕过 %d 项" % (sysproxy["server"] or "未设置", bypass_cnt),
+        )
         procs = snap["procs"]
         self.tile_proc.set(procs["antigravity"], "language_server %d 个" % procs["language_server"])
 
@@ -245,6 +277,264 @@ class OverviewPage(QWidget):
         self.issue_table.resizeRowsToContents()
 
 
+class OverridePage(QWidget):
+    """全局扩展覆写配置页：管理强制走代理域名、全局选项及规则模式热重载。"""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self._dirty = False
+        self._loading_ui = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+
+        # 顶部运行模式与生效状态条
+        top_card = Card("运行模式与内核覆写状态")
+        trow = QHBoxLayout()
+        trow.setSpacing(10)
+        self.badge_rules = Badge("检测中…", "info")
+        self.badge_files = Badge("文件检测中…", "info")
+        self.lbl_target = QLabel("当前生效分组：—")
+        self.lbl_target.setObjectName("PageHint")
+        trow.addWidget(self.badge_rules)
+        trow.addWidget(self.badge_files)
+        trow.addWidget(self.lbl_target, 1)
+
+        self.btn_rule_mode = button("规则模式（推荐：国内直连）")
+        self.btn_rule_mode.clicked.connect(lambda: self._set_mode("rule"))
+        self.btn_global_mode = button("全局模式")
+        self.btn_global_mode.clicked.connect(lambda: self._set_mode("global"))
+        trow.addWidget(self.btn_rule_mode)
+        trow.addWidget(self.btn_global_mode)
+        top_card.box().addLayout(trow)
+        root.addWidget(top_card)
+
+        # 中部左右分栏：左侧规则编辑器，右侧全局扩展覆写选项
+        mid = QHBoxLayout()
+        mid.setSpacing(12)
+
+        rules_card = Card("始终走代理的前置规则（Prepend Rules · 优先级高于订阅直连规则）")
+        add_row = QHBoxLayout()
+        add_row.setSpacing(8)
+        self.inp_domain = QLineEdit()
+        self.inp_domain.setPlaceholderText("输入要强制走代理的域名或规则，如 gemini.google.com 或 claude.ai")
+        self.inp_domain.returnPressed.connect(self._add_domain)
+        add_row.addWidget(self.inp_domain, 1)
+        self.btn_add = button("+ 添加")
+        self.btn_add.clicked.connect(self._add_domain)
+        add_row.addWidget(self.btn_add)
+        self.btn_defaults = button("恢复默认 Gemini / Google 规则")
+        self.btn_defaults.clicked.connect(self._restore_defaults)
+        add_row.addWidget(self.btn_defaults)
+        rules_card.box().addLayout(add_row)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("RuleEditor")
+        self.editor.textChanged.connect(self._mark_dirty)
+        rules_card.box().addWidget(self.editor, 1)
+
+        rule_tip = QLabel(
+            "每行一条：可直接写域名（自动转为 DOMAIN-SUFFIX,域名）或写 DOMAIN / DOMAIN-KEYWORD / IP-CIDR。"
+            "如需强制某域名直连，可写 DOMAIN-SUFFIX,example.com,DIRECT。"
+        )
+        rule_tip.setObjectName("PageHint")
+        rule_tip.setWordWrap(True)
+        rules_card.box().addWidget(rule_tip)
+        mid.addWidget(rules_card, 3)
+
+        opt_card = Card("全局扩展覆写选项（Clash Verge 持久化）")
+        self.chk_enabled = QCheckBox("启用强制代理前置规则")
+        self.chk_enabled.setChecked(True)
+        opt_card.box().addWidget(self.chk_enabled)
+
+        opt_card.box().addSpacing(4)
+        lbl_pol = QLabel("强制规则指向的代理策略组：")
+        lbl_pol.setObjectName("PageHint")
+        opt_card.box().addWidget(lbl_pol)
+        self.cmb_policy = QComboBox()
+        self.cmb_policy.addItem("自动匹配当前订阅主代理组（推荐，跨订阅通用）", "AUTO")
+        opt_card.box().addWidget(self.cmb_policy)
+
+        opt_card.box().addSpacing(6)
+        self.chk_ipv6 = QCheckBox("强制关闭 IPv6（防直连暴露 CN 位置）")
+        self.chk_store = QCheckBox("记忆节点选择（store-selected）")
+        self.chk_hosts = QCheckBox("禁用系统 Hosts（防本地 DNS 污染）")
+        for chk in (self.chk_ipv6, self.chk_store, self.chk_hosts):
+            chk.setChecked(True)
+            opt_card.box().addWidget(chk)
+
+        opt_card.box().addSpacing(6)
+        explain = QLabel(
+            "工作原理：\n"
+            "1. 自动清理旧 Merge.yaml 中在 Clash Verge 2.5+ 已失效的 prepend-rules 写法；\n"
+            "2. 同步写入全局 Merge.yaml 与 Script.js，切换或更新任何订阅都不会丢失；\n"
+            "3. 点击下方保存后立即热重载 Clash 内核生效，且不会改动你的系统代理绕过设置。"
+        )
+        explain.setObjectName("PageHint")
+        explain.setWordWrap(True)
+        opt_card.box().addWidget(explain)
+        opt_card.box().addStretch(1)
+
+        self.btn_save = button("保存覆写并立即重载内核", "primary")
+        self.btn_save.setMinimumHeight(44)
+        self.btn_save.clicked.connect(self._save_and_apply)
+        opt_card.box().addWidget(self.btn_save)
+        mid.addWidget(opt_card, 2)
+
+        root.addLayout(mid, 1)
+        self.reload_from_disk(force=True)
+
+    def _mark_dirty(self):
+        if not self._loading_ui:
+            self._dirty = True
+
+    def reload_from_disk(self, force=False):
+        if self._dirty and not force:
+            return
+        self._loading_ui = True
+        cfg = override.load_override_settings()
+        self.chk_enabled.setChecked(bool(cfg.get("enabled", True)))
+        self.chk_ipv6.setChecked(bool(cfg.get("forceIpv6Off", True)))
+        self.chk_store.setChecked(bool(cfg.get("storeSelected", True)))
+        self.chk_hosts.setChecked(bool(cfg.get("disableSystemHosts", True)))
+        self.editor.setPlainText("\n".join(cfg.get("rules") or []))
+        self._select_policy_combo(cfg.get("targetPolicy") or "AUTO")
+        self._dirty = False
+        self._loading_ui = False
+
+    def _select_policy_combo(self, policy):
+        for i in range(self.cmb_policy.count()):
+            if self.cmb_policy.itemData(i) == policy:
+                self.cmb_policy.setCurrentIndex(i)
+                return
+        if policy and policy != "AUTO":
+            self.cmb_policy.addItem("指定分组：%s" % policy, policy)
+            self.cmb_policy.setCurrentIndex(self.cmb_policy.count() - 1)
+        else:
+            self.cmb_policy.setCurrentIndex(0)
+
+    def update_state(self, snap):
+        kernel = snap.get("kernel") or {}
+        ov = snap.get("override") or {}
+        cur_mode = (kernel.get("mode") or "rule").lower()
+
+        self.btn_rule_mode.setObjectName("PrimaryBtn" if cur_mode == "rule" else "GhostBtn")
+        self.btn_global_mode.setObjectName("PrimaryBtn" if cur_mode == "global" else "GhostBtn")
+        for b in (self.btn_rule_mode, self.btn_global_mode):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+        # 更新策略组下拉选项（保留当前选中值）
+        cur_data = self.cmb_policy.currentData() or (ov.get("settings") or {}).get("targetPolicy") or "AUTO"
+        selectors = (ov.get("routing") or {}).get("selectors") or []
+        self._loading_ui = True
+        self.cmb_policy.clear()
+        self.cmb_policy.addItem("自动匹配当前订阅主代理组（推荐，跨订阅通用）", "AUTO")
+        for g in selectors:
+            self.cmb_policy.addItem("固定分组：%s" % pretty(g), g)
+        self._select_policy_combo(cur_data)
+        self._loading_ui = False
+
+        if not kernel.get("ok"):
+            self.badge_rules.setText("内核未连接")
+            self.badge_rules.set_level("bad")
+        elif ov.get("all_active"):
+            self.badge_rules.setText("内核已生效 %d/%d 条" % (ov.get("active_rules", 0), ov.get("total_rules", 0)))
+            self.badge_rules.set_level("ok")
+        else:
+            self.badge_rules.setText("待生效 %d/%d 条" % (ov.get("active_rules", 0), ov.get("total_rules", 0)))
+            self.badge_rules.set_level("warn")
+
+        persist_ok = bool(ov.get("script_managed")) and not bool(ov.get("merge_has_broken_key"))
+        if persist_ok:
+            self.badge_files.setText("全局 Script.js / Merge.yaml 已同步")
+            self.badge_files.set_level("ok")
+        else:
+            self.badge_files.setText("全局覆写文件待更新")
+            self.badge_files.set_level("warn")
+
+        tgrp = pretty(ov.get("target_group") or "—")
+        tnode = pretty(ov.get("exit_node") or "—")
+        self.lbl_target.setText("生效出口：%s → %s" % (tgrp, tnode))
+
+    def _add_domain(self):
+        norm = override.normalize_rule_spec(self.inp_domain.text())
+        if not norm:
+            return
+        existing = override.parse_rules_text(self.editor.toPlainText())
+        key = ",".join(norm.split(",")[:2]).lower()
+        filtered = [r for r in existing if ",".join(r.split(",")[:2]).lower() != key]
+        updated = [norm] + filtered
+        self.editor.setPlainText("\n".join(updated))
+        self.inp_domain.clear()
+        self._dirty = True
+
+    def _restore_defaults(self):
+        existing = override.parse_rules_text(self.editor.toPlainText())
+        merged = list(paths.DEFAULT_FORCE_RULES)
+        default_keys = {",".join(r.split(",")[:2]).lower() for r in merged}
+        for r in existing:
+            if ",".join(r.split(",")[:2]).lower() not in default_keys:
+                merged.append(r)
+        self.editor.setPlainText("\n".join(merged))
+        self._dirty = True
+
+    def _set_mode(self, mode):
+        self.btn_rule_mode.setEnabled(False)
+        self.btn_global_mode.setEnabled(False)
+
+        def done(result):
+            ok, msg = result
+            self.btn_rule_mode.setEnabled(True)
+            self.btn_global_mode.setEnabled(True)
+            self.app.log(("✔ " if ok else "✘ ") + msg)
+            self.app.refresh(deep=True)
+
+        self.app.run_task(lambda: actions.set_clash_mode(mode), done)
+
+    def _save_and_apply(self):
+        rules = override.parse_rules_text(self.editor.toPlainText())
+        if self.chk_enabled.isChecked() and not rules:
+            QMessageBox.warning(self, "规则为空", "请至少保留一条强制代理规则，或点击「恢复默认 Gemini / Google 规则」。")
+            return
+        cfg = {
+            "enabled": self.chk_enabled.isChecked(),
+            "targetPolicy": self.cmb_policy.currentData() or "AUTO",
+            "forceIpv6Off": self.chk_ipv6.isChecked(),
+            "storeSelected": self.chk_store.isChecked(),
+            "disableSystemHosts": self.chk_hosts.isChecked(),
+            "rules": rules,
+        }
+        self.btn_save.setEnabled(False)
+        self.btn_save.setText("正在写入并重载内核…")
+
+        def work():
+            return override.apply_override(cfg, reload_kernel=True)
+
+        def done(result):
+            ok, logs = result
+            self.btn_save.setEnabled(True)
+            self.btn_save.setText("保存覆写并立即重载内核")
+            for line in logs:
+                self.app.log(line)
+            if ok:
+                self._loading_ui = True
+                self.editor.setPlainText("\n".join(rules))
+                self._dirty = False
+                self._loading_ui = False
+                QMessageBox.information(
+                    self, "已生效",
+                    "\n".join(logs) + "\n\n现在可在「规则模式」下保持国内网站直连，同时列表中的域名将始终强制走代理。",
+                )
+            else:
+                QMessageBox.warning(self, "部分失败", "\n".join(logs))
+            self.app.refresh(deep=True)
+
+        self.app.run_task(work, done)
+
+
 class LaunchPage(QWidget):
     def __init__(self, app):
         super().__init__()
@@ -281,7 +571,7 @@ class LaunchPage(QWidget):
         actions_row.addWidget(self.btn_kill, 1)
         root.addLayout(actions_row)
 
-        log_card = Card("启动日志")
+        log_card = Card("运行日志")
         self.log = LogView()
         log_card.box().addWidget(self.log)
         root.addWidget(log_card, 1)
@@ -289,9 +579,15 @@ class LaunchPage(QWidget):
     def update_state(self, snap):
         kernel = snap["kernel"]
         port = kernel.get("port") or paths.DEFAULT_PORT
+        mode = kernel.get("mode") or "—"
         self.summary.setText(
-            "端口 %d　·　节点 %s　·　代理 http://127.0.0.1:%d"
-            % (port, pretty(kernel.get("node") or "—"), port)
+            "端口 %d　·　模式 %s　·　生效出口 %s (%s)　·　代理 http://127.0.0.1:%d"
+            % (
+                port, mode,
+                pretty(kernel.get("node") or "—"),
+                pretty(kernel.get("group") or "GLOBAL"),
+                port,
+            )
         )
 
     def _launch(self):
@@ -339,10 +635,10 @@ class NodesPage(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(10)
-        self.current = QLabel("当前节点：—")
+        self.current = QLabel("当前出口：—")
         bar.addWidget(self.current, 1)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索节点名…")
+        self.search.setPlaceholderText("搜索节点名（如 日本 / 新加坡 / 美国）…")
         self.search.textChanged.connect(self._filter)
         bar.addWidget(self.search, 1)
         self.btn_reload = button("刷新列表")
@@ -356,11 +652,11 @@ class NodesPage(QWidget):
         bar.addWidget(self.btn_switch)
         root.addLayout(bar)
 
-        self.table = _table(["节点", "延迟", "地区"], stretch=0)
+        self.table = _table(["节点", "延迟", "Google & Gemini 实测"], stretch=0)
         self.table.doubleClicked.connect(lambda *_: self._switch())
         root.addWidget(self.table, 1)
 
-        self.hint = QLabel("双击行可切换。地区列在实测后填充（合格=200 不跳 .hk）。")
+        self.hint = QLabel("双击行可多组同步切换（同时更新 GLOBAL、当前订阅主策略组及 AI/Google 分组，不影响直连组）。")
         self.hint.setObjectName("PageHint")
         root.addWidget(self.hint)
 
@@ -368,13 +664,34 @@ class NodesPage(QWidget):
         self.btn_reload.setEnabled(False)
 
         def work():
-            members, now = clash_api.group_members("GLOBAL")
-            return {"all": members, "now": now}
+            cfg = clash_api.configs()
+            proxies_map = clash_api.proxies().get("proxies") or {}
+            routing = clash_api.detect_routing_groups(proxies_map)
+            mode = cfg.get("mode") or "rule"
+            active_grp = "GLOBAL" if mode == "global" else routing["primary"]
+            members = (proxies_map.get(active_grp) or {}).get("all") or (proxies_map.get("GLOBAL") or {}).get("all") or []
+            eff_node = clash_api.resolve_exit_node(active_grp, proxies_map)
+            non_leaf = {
+                k for k, v in proxies_map.items()
+                if isinstance(v, dict) and v.get("type") in ("Selector", "URLTest", "Fallback", "LoadBalance")
+            }
+            return {
+                "all": members,
+                "group": active_grp,
+                "now": eff_node,
+                "sync_groups": routing["sync_groups"],
+                "non_leaf": non_leaf,
+            }
 
         def done(data):
             self.btn_reload.setEnabled(True)
-            self._all = [n for n in (data.get("all") or []) if _is_node(n)]
-            self.current.setText("当前节点：" + pretty(data.get("now") or "—"))
+            non_leaf = data.get("non_leaf") or set()
+            self._all = [n for n in (data.get("all") or []) if _is_node(n, non_leaf)]
+            sync_str = " / ".join(pretty(g) for g in (data.get("sync_groups") or []))
+            self.current.setText(
+                "当前出口：%s → %s（同步组：%s）"
+                % (pretty(data.get("group") or "—"), pretty(data.get("now") or "—"), sync_str)
+            )
             self._fill(self._all)
 
         def failed(msg):
@@ -392,7 +709,7 @@ class NodesPage(QWidget):
             self.table.setItem(r, 0, item)
             self.table.setItem(r, 1, _cell("—"))
             self.table.setItem(r, 2, _cell("—"))
-        self.hint.setText("共 %d 个节点；「实测可见项」最多检测前 6 个。" % len(names))
+        self.hint.setText("共 %d 个节点；「实测可见项」将逐个真实探测前 6 个节点的延迟与 Gemini 锁区情况（测完自动恢复原节点）。" % len(names))
 
     def _filter(self, text):
         text = (text or "").strip().lower()
@@ -411,15 +728,14 @@ class NodesPage(QWidget):
 
     def _test_visible(self):
         port = int(self.app.snap.get("kernel", {}).get("port") or paths.DEFAULT_PORT)
-        names = self._visible_names()
+        names = self._visible_names(limit=6)
         if not names:
             return
         self.btn_test.setEnabled(False)
         self.btn_test.setText("实测中…")
 
         def work():
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                return list(pool.map(lambda n: (n, checks.region_test(port, timeout=8)), names))
+            return actions.test_nodes_batch(port, names)
 
         def done(results):
             self.btn_test.setEnabled(True)
@@ -429,20 +745,26 @@ class NodesPage(QWidget):
                 item = self.table.item(r, 0)
                 if item:
                     row_of[item.data(Qt.UserRole) or item.text()] = r
-            for name, res in results:
+            for name, delay, res in results:
                 r = row_of.get(name)
                 if r is None:
                     continue
-                if res["ok"]:
-                    label, color = "合格", theme.ACCENT
-                elif res["code"] in (301, 302, 303, 307, 308):
-                    label, color = "受限", theme.WARN
+                d_cell = _cell("%d ms" % delay if delay is not None else "超时")
+                d_cell.setForeground(QColor(theme.ACCENT if delay is not None else theme.DANGER))
+                self.table.setItem(r, 1, d_cell)
+
+                if res.get("ok"):
+                    label, color = "合格 (Google + Gemini 可用)", theme.ACCENT
+                elif res.get("gemini_restricted"):
+                    label, color = "Gemini 锁区 (%s)" % res.get("detail", "地区不支持"), theme.WARN
+                elif res.get("code") in (301, 302, 303, 307, 308):
+                    label, color = "Google 受限 (%s)" % res.get("redirect", ""), theme.WARN
                 else:
-                    label, color = "失败", theme.DANGER
+                    label, color = "失败 (%s)" % (res.get("detail") or "不可达"), theme.DANGER
                 cell = _cell(label)
                 cell.setForeground(QColor(color))
                 self.table.setItem(r, 2, cell)
-            self.app.log("节点实测完成：%d 个" % len(results))
+            self.app.log("节点实测完成：%d 个（已恢复原节点选择）" % len(results))
 
         def failed(msg):
             self.btn_test.setEnabled(True)
@@ -463,8 +785,8 @@ class NodesPage(QWidget):
         def done(result):
             ok, msg = result
             self.app.log(("✔ " if ok else "✘ ") + msg)
-            self.current.setText("当前节点：" + pretty(name))
-            self.app.refresh()
+            self.reload()
+            self.app.refresh(deep=True)
 
         self.app.run_task(lambda: actions.switch_node(name), done)
 
@@ -488,29 +810,39 @@ class SettingsPage(QWidget):
         self.btn_apply.clicked.connect(self._apply_port)
         row.addWidget(self.btn_apply)
         port_card.box().addLayout(row)
-        tip = QLabel("会同时修改内核、config.yaml、系统代理与环境变量。"
+        tip = QLabel("会同时修改内核、config.yaml、clash-verge.yaml、系统代理与环境变量。"
                      "7898–7997 是 Windows 保留段，建议 7998。")
         tip.setObjectName("PageHint")
         tip.setWordWrap(True)
         port_card.box().addWidget(tip)
         root.addWidget(port_card)
 
-        proxy_card = Card("系统代理")
+        proxy_card = Card("系统代理（WinINET）")
         prow = QHBoxLayout()
-        self.chk_proxy = QCheckBox("启用系统代理（WinINET）")
+        self.chk_proxy = QCheckBox("启用系统代理")
         self.chk_proxy.stateChanged.connect(self._toggle_proxy)
         prow.addWidget(self.chk_proxy)
         prow.addStretch(1)
         proxy_card.box().addLayout(prow)
+        self.lbl_bypass = QLabel("代理绕过列表（ProxyOverride）：读取中…")
+        self.lbl_bypass.setObjectName("PageHint")
+        self.lbl_bypass.setWordWrap(True)
+        proxy_card.box().addWidget(self.lbl_bypass)
         root.addWidget(proxy_card)
 
         env_card = Card("代理环境变量（HKCU\\Environment）")
         self.env_table = _table(["变量", "值"])
         self.env_table.setMinimumHeight(148)
         env_card.box().addWidget(self.env_table)
+        ebtns = QHBoxLayout()
         self.btn_env = button("重设 8 个变量")
         self.btn_env.clicked.connect(self._reset_env)
-        env_card.box().addWidget(self.btn_env)
+        self.btn_clear_env = button("清理代理环境变量")
+        self.btn_clear_env.clicked.connect(self._clear_env)
+        ebtns.addWidget(self.btn_env)
+        ebtns.addWidget(self.btn_clear_env)
+        ebtns.addStretch(1)
+        env_card.box().addLayout(ebtns)
         root.addWidget(env_card, 1)
 
     def update_state(self, snap):
@@ -518,7 +850,17 @@ class SettingsPage(QWidget):
         kernel = snap["kernel"]
         if kernel.get("port"):
             self.port.setValue(int(kernel["port"]))
-        self.chk_proxy.setChecked(bool(snap["sysproxy"]["enable"]))
+        sysproxy = snap["sysproxy"]
+        self.chk_proxy.setChecked(bool(sysproxy["enable"]))
+        ov_raw = sysproxy.get("override") or ""
+        tokens = [t.strip() for t in ov_raw.split(";") if t.strip()]
+        preview = "；".join(tokens[:8]) + (" …" if len(tokens) > 8 else "")
+        self.lbl_bypass.setText(
+            "当前保留 %d 项系统代理绕过设置（只读保护，Proxy Console 不会改动）：%s"
+            % (len(tokens), preview or "无")
+        )
+        self.lbl_bypass.setToolTip(ov_raw)
+
         env = snap["env"]
         rows = [(n, env.get(n, "")) for n in
                 ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")]
@@ -531,6 +873,7 @@ class SettingsPage(QWidget):
     def _apply_port(self):
         port = int(self.port.value())
         self.app.target_port = port
+        paths.save_settings({"port": port})
         self.app.run_task(lambda: actions.repair(port), self._repaired)
 
     def _repaired(self, result):
@@ -538,7 +881,7 @@ class SettingsPage(QWidget):
         for line in logs:
             self.app.log(line)
         if ok:
-            QMessageBox.information(self, "完成", "端口已应用。\n建议到 Clash Verge 设置页确认端口显示一致。")
+            QMessageBox.information(self, "完成", "端口与全局覆写已同步应用。")
         else:
             QMessageBox.warning(self, "部分失败", "\n".join(logs))
         self.app.refresh()
@@ -566,6 +909,14 @@ class SettingsPage(QWidget):
 
         self.app.run_task(lambda: actions.set_env_vars(port), done)
 
+    def _clear_env(self):
+        def done(result):
+            ok, msg = result
+            self.app.log(("✔ " if ok else "✘ ") + msg)
+            self.app.refresh()
+
+        self.app.run_task(actions.clear_env_vars, done)
+
 
 class DiagnosePage(QWidget):
     def __init__(self, app):
@@ -577,7 +928,7 @@ class DiagnosePage(QWidget):
         root.setSpacing(12)
 
         bar = QHBoxLayout()
-        self.btn_run = button("运行完整诊断（含节点实测）", "primary")
+        self.btn_run = button("运行完整诊断（含规则覆写与 Gemini 实测）", "primary")
         self.btn_run.clicked.connect(self._run)
         bar.addWidget(self.btn_run)
         self.btn_copy = button("复制报告")
@@ -601,10 +952,10 @@ class DiagnosePage(QWidget):
 
         def done(payload):
             self.btn_run.setEnabled(True)
-            self.btn_run.setText("运行完整诊断（含节点实测）")
+            self.btn_run.setText("运行完整诊断（含规则覆写与 Gemini 实测）")
             snap, items = payload
             self.table.setRowCount(len(items))
-            lines = ["Antigravity 代理控制台 · 诊断报告",
+            lines = [paths.APP_NAME + " · 诊断报告",
                      "时间：" + time.strftime("%Y-%m-%d %H:%M:%S"), ""]
             for r, (name, ok, detail) in enumerate(items):
                 self.table.setItem(r, 0, _cell(name))
@@ -621,7 +972,7 @@ class DiagnosePage(QWidget):
 
         def failed(msg):
             self.btn_run.setEnabled(True)
-            self.btn_run.setText("运行完整诊断（含节点实测）")
+            self.btn_run.setText("运行完整诊断（含规则覆写与 Gemini 实测）")
             self.app.log("诊断失败：" + msg)
 
         self.app.run_task(work, done, failed)

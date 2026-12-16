@@ -21,7 +21,7 @@ proc = subprocess.Popen(args, cwd=APP)
 hwnd = None
 for _ in range(48):
     time.sleep(0.25)
-    hwnd = win32gui.FindWindow(None, "网络代理控制台")
+    hwnd = win32gui.FindWindow(None, "Proxy Console")
     if hwnd:
         break
 

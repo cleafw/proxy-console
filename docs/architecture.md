@@ -1,7 +1,7 @@
-# 架构｜网络代理控制台
+# 架构｜Proxy Console
 
-- 版本：1.0
-- 日期：2026-12-10
+- 版本：1.1
+- 日期：2026-12-16
 - 角色：BMAD · Architect
 
 ---
@@ -45,6 +45,8 @@
 | D5 | 不自建代理、不接管 TUN | 与 Clash Verge / UU 远程职责冲突 |
 | D6 | 长任务走 `QThreadPool + QRunnable`，结果用 Qt 信号回主线程 | 实测单次最长 8s，阻塞会假死 |
 | D7 | 默认 `pythonw` 启动（无控制台），异常写 `app.log` | 双击体验 |
+| D8 | 全局前置规则用 `Script.js` 持久化 + `clash-verge.yaml` 热重载（`PUT /configs?force=true`），清理 `Merge.yaml` 失效的 `prepend-rules` | Clash Verge 2.5+ 不合并 `Merge.yaml` 顶层 `prepend-rules`；`Script.js` 可跨订阅动态匹配主策略组 |
+| D9 | 系统代理修改绝不覆盖 `ProxyOverride`，并检测强制代理域名是否被 `ProxyOverride` / `NO_PROXY` 误绕过 | 保护用户的国内直连绕过列表，同时防止强制代理域名因系统级绕过不进 Clash |
 
 ## 4. 数据流（以「一键修复」为例）
 
