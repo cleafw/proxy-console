@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""生成并校验桌面「Proxy Console.lnk」快捷方式，清理旧中文同名快捷方式。"""
+"""生成并校验桌面「Proxy Console.lnk」快捷方式，清理旧中文快捷方式并刷新桌面视图。"""
+import ctypes
 import os
 import shutil
 
@@ -17,12 +18,42 @@ if not os.path.isfile(PYW):
 MAIN = os.path.join(APP, "src", "main.py")
 ICON = os.path.join(APP, "assets", "icon.ico")
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
-OLD_LNK = os.path.join(DESKTOP, "网络代理控制台.lnk")
+OLD_NAMES = ("网络代理控制台.lnk", "Antigravity 免TUN代理.lnk")
 LNK = os.path.join(DESKTOP, "Proxy Console.lnk")
 
-if os.path.exists(OLD_LNK):
-    shutil.copy2(OLD_LNK, os.path.join(DATA, "网络代理控制台.lnk.bak"))
-    os.remove(OLD_LNK)
+
+def _notify_shell(deleted_paths=(), created_path=""):
+    try:
+        shell32 = ctypes.windll.shell32
+        SHCNE_CREATE = 0x00000002
+        SHCNE_DELETE = 0x00000004
+        SHCNE_UPDATEITEM = 0x00002000
+        SHCNE_UPDATEDIR = 0x00001000
+        SHCNE_ASSOCCHANGED = 0x08000000
+        SHCNF_PATHW = 0x0005
+        SHCNF_IDLIST = 0x0000
+        SHCNF_FLUSH = 0x1000
+        for p in deleted_paths:
+            shell32.SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW | SHCNF_FLUSH, ctypes.c_wchar_p(p), None)
+        if created_path:
+            shell32.SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, ctypes.c_wchar_p(created_path), None)
+            shell32.SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, ctypes.c_wchar_p(created_path), None)
+        shell32.SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, ctypes.c_wchar_p(DESKTOP), None)
+        shell32.SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None)
+    except Exception:
+        pass
+
+
+removed = []
+for old_name in OLD_NAMES:
+    old_path = os.path.join(DESKTOP, old_name)
+    if os.path.exists(old_path):
+        shutil.copy2(old_path, os.path.join(DATA, old_name + ".bak"))
+        if not os.path.exists(LNK):
+            os.replace(old_path, LNK)
+        else:
+            os.remove(old_path)
+        removed.append(old_path)
 
 if os.path.exists(LNK):
     shutil.copy2(LNK, os.path.join(DATA, "Proxy Console.lnk.bak"))
@@ -35,11 +66,13 @@ try:
     link.SetArguments('"%s"' % MAIN)
     link.SetWorkingDirectory(APP)
     link.SetIconLocation(ICON, 0)
-    link.SetDescription("Proxy Console (Clash & Rule Override GUI)")
+    link.SetDescription("Proxy Console")
     link.SetShowCmd(1)
     link.QueryInterface(pythoncom.IID_IPersistFile).Save(LNK, 0)
 finally:
     pythoncom.CoUninitialize()
+
+_notify_shell(removed, LNK)
 
 pythoncom.CoInitialize()
 try:
