@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QTimer  # noqa: E402
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
+from core import paths  # noqa: E402
 from ui import theme  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 
@@ -19,7 +20,7 @@ OUT = os.path.join(os.path.dirname(SRC), "data")
 os.makedirs(OUT, exist_ok=True)
 
 app = QApplication([])
-app.setStyleSheet(theme.QSS)
+theme.apply(app, paths.get_theme_mode())
 window = MainWindow()
 window.resize(1160, 780)
 window.show()
@@ -27,6 +28,12 @@ window.show()
 
 def shot_overview():
     window.grab().save(os.path.join(OUT, "preview_overview.png"))
+    window._switch("targets")
+    QTimer.singleShot(800, shot_targets)
+
+
+def shot_targets():
+    window.grab().save(os.path.join(OUT, "preview_targets.png"))
     window._switch("override")
     QTimer.singleShot(800, shot_override)
 

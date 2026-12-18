@@ -7,18 +7,136 @@
 - 真实出口节点与 Google + Gemini 地区可用性实测
 """
 from concurrent.futures import ThreadPoolExecutor
+import csv
+import io
 import os
 import re
 import subprocess
 import winreg
 
-from . import clash_api, override, paths
+from . import browser, clash_api, override, paths
 
 CREATE_NO_WINDOW = 0x08000000  # pythonw 下不加它会为每个 tasklist/curl 闪一个黑框
 GEMINI_PROBE_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models"
     "?key=AIzaSyInvalidKeyForRegionProbe"
 )
+
+# 本机可识别的 AI 客户端进程表（总览统计 / 按需显示「结束进程」）。
+# 不含 Cursor 等宿主 IDE，避免误杀当前工作环境。
+#
+# 匹配约定（刻意收紧，防误检）：
+# - 只按 tasklist 映像名「整名相等」计数，禁止子串 / 窗口标题匹配
+# - main_images：主进程；仅当主进程 count>0 才视为该客户端在跑、才显示结束按钮
+# - images：结束进程时 taskkill 的映像列表（可含 helper）
+# - helper_images：附属进程，仅在主进程已确认在跑时才计入统计
+#   （例如 language_server.exe  alone 不算 Antigravity；
+#    codex-windows-sandbox-service.exe 不是 codex.exe，绝不会命中）
+AI_CLIENTS = (
+    {
+        "id": "antigravity",
+        "title": "Antigravity",
+        "main_images": ("Antigravity.exe",),
+        "helper_images": ("language_server.exe",),
+        "images": ("Antigravity.exe", "language_server.exe"),
+        "reads_env": True,
+        "restart_hint": True,
+    },
+    {
+        "id": "codex",
+        "title": "Codex",
+        # 仅 Codex CLI/桌面主进程；不含 codex-windows-sandbox-service 等旁路服务
+        "main_images": ("codex.exe",),
+        "helper_images": (),
+        "images": ("codex.exe",),
+        "reads_env": True,
+        "restart_hint": True,
+    },
+    {
+        "id": "chatgpt",
+        "title": "ChatGPT",
+        # 仅官方桌面端主进程；不扫窗口标题（浏览器里打开 chatgpt.com 不算）
+        "main_images": ("ChatGPT.exe",),
+        "helper_images": (),
+        "images": ("ChatGPT.exe",),
+        "reads_env": False,
+        "restart_hint": True,
+    },
+    {
+        "id": "claude",
+        "title": "Claude",
+        # Windows 进程名大小写不敏感；仅 Claude 桌面端主进程
+        "main_images": ("Claude.exe",),
+        "helper_images": (),
+        "images": ("Claude.exe",),
+        "reads_env": True,
+        "restart_hint": True,
+    },
+)
+
+_AI_CLIENT_MAP = {c["id"]: c for c in AI_CLIENTS}
+
+
+def get_ai_client(client_id):
+    return _AI_CLIENT_MAP.get(client_id)
+
+
+def running_ai_clients(procs):
+    """从 snapshot.procs 取出正在运行的客户端条目（须主进程在跑）。"""
+    if not procs:
+        return []
+    clients = procs.get("clients")
+    if clients is not None:
+        running = []
+        for c in clients:
+            main_count = int(c.get("main_count") or 0)
+            count = int(c.get("count") or 0)
+            # 新字段优先；旧快照无 main_count 时退回 count>0
+            if "main_count" in c:
+                if main_count > 0:
+                    running.append(c)
+            elif count > 0:
+                running.append(c)
+        return running
+    # 兼容旧结构：仅 Antigravity.exe 算在跑，单独 language_server 不算
+    out = []
+    ag_n = int(procs.get("antigravity") or 0)
+    if ag_n > 0:
+        meta = get_ai_client("antigravity") or {}
+        ls_n = int(procs.get("language_server") or 0)
+        out.append({
+            "id": "antigravity",
+            "title": meta.get("title") or "Antigravity",
+            "count": ag_n + ls_n,
+            "main_count": ag_n,
+            "by_image": {
+                "Antigravity.exe": ag_n,
+                "language_server.exe": ls_n,
+            },
+            "reads_env": True,
+            "restart_hint": True,
+        })
+    return out
+
+
+def env_port_role(procs):
+    """端口表「环境变量」行的作用文案：按实际检测到的读 env 客户端动态生成。"""
+    readers = [
+        c["title"] for c in running_ai_clients(procs) if c.get("reads_env")
+    ]
+    if readers:
+        role = "命令行 / " + "、".join(readers)
+        detail = (
+            "%s 等进程读环境变量代理；这里指错会报网络错误。"
+            % "、".join(readers)
+        )
+    else:
+        role = "命令行 / AI 客户端"
+        detail = (
+            "CLI 与读环境变量的 AI 客户端（如 Antigravity language_server、Codex）。"
+            "这里指错会报网络错误。"
+        )
+    return role, detail
 
 
 def _read_config_yaml():
@@ -108,18 +226,95 @@ def _env_port(value):
     return int(m.group(1)) if m else None
 
 
-def _process_counts():
-    counts = {"antigravity": 0, "language_server": 0}
+def _tasklist_image_counts():
+    """解析 tasklist CSV，按映像名整名相等计数（大小写不敏感）。
+
+    只用 Image Name 列，不用 /V 窗口标题，避免浏览器标签等误检。
+    """
+    counts = {}
     try:
-        proc = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                              capture_output=True, timeout=10,
-                              creationflags=CREATE_NO_WINDOW)
-        text = proc.stdout.decode("mbcs", errors="ignore").lower()
-        counts["antigravity"] = text.count("antigravity.exe")
-        counts["language_server"] = text.count("language_server.exe")
+        proc = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True, timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        text = proc.stdout.decode("mbcs", errors="ignore")
     except Exception:
-        pass
+        return counts
+    if not text.strip():
+        return counts
+    try:
+        rows = csv.reader(io.StringIO(text))
+    except Exception:
+        return counts
+    for row in rows:
+        if not row:
+            continue
+        name = (row[0] or "").strip().lower()
+        if not name or name == "image name":
+            continue
+        counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+def _client_image_lists(meta):
+    """返回 (main_images, helper_images, all_track_images)。"""
+    mains = tuple(meta.get("main_images") or ())
+    helpers = tuple(meta.get("helper_images") or ())
+    if not mains and not helpers:
+        # 兼容旧表：整表 images 都当主进程
+        mains = tuple(meta.get("images") or ())
+    track = []
+    for img in mains + helpers + tuple(meta.get("images") or ()):
+        if img and img not in track:
+            track.append(img)
+    return mains, helpers, tuple(track)
+
+
+def _process_counts():
+    """扫描 tasklist，返回各 AI 客户端进程计数。
+
+    结构：
+      clients: 全量条目（含 count=0）；仅主进程在跑时 count>0
+      total: 正在运行的客户端进程总数（主+已确认的 helper）
+      antigravity / language_server: 兼容旧字段
+    """
+    image_counts = _tasklist_image_counts()
+    clients = []
+    by_id = {}
+    for meta in AI_CLIENTS:
+        mains, helpers, track = _client_image_lists(meta)
+        by_image = {img: int(image_counts.get(img.lower(), 0)) for img in track}
+        main_count = sum(by_image.get(img, 0) for img in mains)
+        # 附属进程只在主进程确认在跑时计入，避免 language_server 等泛名误报
+        if main_count > 0:
+            helper_count = sum(by_image.get(img, 0) for img in helpers)
+            for img in helpers:
+                by_image[img] = int(image_counts.get(img.lower(), 0))
+        else:
+            helper_count = 0
+            for img in helpers:
+                by_image[img] = 0
+        entry = {
+            "id": meta["id"],
+            "title": meta["title"],
+            "count": main_count + helper_count if main_count > 0 else 0,
+            "main_count": main_count,
+            "by_image": by_image,
+            "reads_env": bool(meta.get("reads_env")),
+            "restart_hint": bool(meta.get("restart_hint")),
+        }
+        clients.append(entry)
+        by_id[meta["id"]] = entry
+
+    ag = by_id.get("antigravity") or {}
+    by_image = ag.get("by_image") or {}
+    return {
+        "clients": clients,
+        "total": sum(c["count"] for c in clients),
+        "antigravity": int(by_image.get("Antigravity.exe") or 0),
+        "language_server": int(by_image.get("language_server.exe") or 0),
+    }
 
 
 def _curl_probe_google(curl, proxy_url, timeout):
@@ -199,7 +394,7 @@ def region_test(port, timeout=7):
     elif m_res["restricted"]:
         detail = m_res["detail"]
     elif g_res["code"] in (301, 302, 303, 307, 308):
-        detail = "Google 跳转受限地区 (%s)" % g_res["redirect"]
+        detail = "Google 探测被重定向到受限地区页"
     else:
         detail = g_res["err"] or m_res["detail"] or ("HTTP %s" % g_res["code"])
 
@@ -245,6 +440,7 @@ def snapshot(deep=False):
         "override": None,
         "region": None,
         "endpoints": {},
+        "chrome": None,
         "issues": [],
         "target": paths.DEFAULT_PORT,
     }
@@ -290,12 +486,24 @@ def snapshot(deep=False):
         for url in paths.VERIFY_URLS:
             snap["endpoints"][url] = endpoint_test(port, url)
 
+    try:
+        snap["chrome"] = browser.detect()
+    except Exception as exc:  # noqa: BLE001
+        snap["chrome"] = {
+            "installed": False,
+            "running": False,
+            "browsers": [],
+            "running_names": [],
+            "status": "not_installed",
+            "message": "Chrome 系检测失败：%s" % exc,
+        }
+
     _evaluate(snap)
     return snap
 
 
-def _issue(level, layer, msg, fix=""):
-    return {"level": level, "layer": layer, "msg": msg, "fix": fix}
+def _issue(level, layer, msg, fix="", tip=""):
+    return {"level": level, "layer": layer, "msg": msg, "fix": fix, "tip": tip}
 
 
 def _evaluate(snap):
@@ -369,30 +577,52 @@ def _evaluate(snap):
         issues.append(_issue("warn", "TUN", "TUN 已开启，会与 UU 远程等 P2P 冲突",
                              "在 Clash Verge 关闭虚拟网卡模式"))
 
-    # 6) 出口节点与 Gemini 地区限制
+    # 6) 出口节点与地区完整性（影响 Gemini / Antigravity）
     if snap.get("region") is not None:
         region = snap["region"]
+        affected = "Gemini / Antigravity"
+        redirect = region.get("redirect") or ""
+        tip = redirect if redirect else ""
         if region["ok"] is True:
             pass
         elif region.get("gemini_restricted"):
-            issues.append(_issue("fail", "Gemini 锁区",
-                                 "当前出口（%s）不支持 Gemini：%s"
-                                 % (k.get("node") or "未知", region.get("detail", "")),
-                                 "在「节点」页实测并切换到美 / 日 / 新 / 台合格节点"))
+            issues.append(_issue(
+                "fail", "地区完整性",
+                "%s 不可用：当前出口（%s）被判地区不支持"
+                % (affected, k.get("node") or "未知"),
+                "在「节点」页实测并切换到美 / 日 / 新 / 台合格节点",
+                tip=region.get("detail") or tip,
+            ))
         elif region["code"] in (301, 302, 303, 307, 308):
-            issues.append(_issue("fail", "节点", "出口被判受限地区（跳转 %s）" % region["redirect"],
-                                 "在「节点」页切换到实测合格的节点"))
+            issues.append(_issue(
+                "fail", "地区完整性",
+                "%s 不可用：Google 探测被重定向到受限地区页" % affected,
+                "在「节点」页切换到实测合格的节点",
+                tip=tip,
+            ))
         elif region["ok"] is False:
-            issues.append(_issue("fail", "节点", "经代理实测失败（%s）"
-                                 % (region.get("detail") or region["err"] or "HTTP %s" % region["code"]),
-                                 "检查节点是否可用，或一键修复后重试"))
+            issues.append(_issue(
+                "fail", "地区完整性",
+                "%s 探测失败（%s）"
+                % (affected, region.get("detail") or region["err"] or "HTTP %s" % region["code"]),
+                "检查节点是否可用，或一键修复后重试",
+                tip=tip,
+            ))
 
-    # 7) 进程
-    if snap["procs"]["antigravity"] > 0 and snap["procs"]["language_server"] > 0:
-        issues.append(_issue("info", "进程",
-                             "Antigravity 正在运行（%d 个进程），新启动参数只在重启后生效"
-                             % snap["procs"]["antigravity"],
-                             "如需应用新启动参数，先退出再启动"))
+    # 7) 进程：任一需重启才吃新代理参数的 AI 客户端在跑时提示
+    restarting = [
+        c for c in running_ai_clients(snap.get("procs") or {})
+        if c.get("restart_hint")
+    ]
+    if restarting:
+        names = "、".join(
+            "%s（%d）" % (c["title"], c["count"]) for c in restarting
+        )
+        issues.append(_issue(
+            "info", "进程",
+            "检测到 AI 客户端正在运行：%s；新代理参数 / 出口通常需重启后生效" % names,
+            "如需应用新参数，先结束对应进程再启动",
+        ))
 
 
 def diagnose_items(snap):
@@ -445,5 +675,22 @@ def diagnose_items(snap):
     items.append(("TUN", not bool(k.get("tun")), "已关闭" if not k.get("tun") else "开启"))
     if snap.get("region") is not None:
         r = snap["region"]
-        items.append(("Google & Gemini 实测", r["ok"] is True, r.get("detail") or ("HTTP %s" % r["code"])))
+        items.append((
+            "地区完整性（Gemini / Antigravity）",
+            r["ok"] is True,
+            r.get("detail") or ("HTTP %s" % r["code"]),
+        ))
+    chrome = snap.get("chrome") or {}
+    chrome_ok = chrome.get("status") in ("running", "installed_not_running")
+    items.append((
+        "Chrome 系浏览器",
+        chrome_ok,
+        chrome.get("message") or "未检测",
+    ))
+    if chrome.get("status") == "not_installed":
+        items.append((
+            "Chrome 下载",
+            False,
+            paths.CHROME_DOWNLOAD_URL,
+        ))
     return items

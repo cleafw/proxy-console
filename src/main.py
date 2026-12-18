@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Entry point: Proxy Console."""
+"""Entry point: AI 代理工坊 (AI Proxy Studio)."""
 import os
 import sys
 
@@ -19,11 +19,11 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     app.setApplicationName(paths.APP_NAME)
-    app.setStyleSheet(theme.QSS)
+    paths.ensure_dirs()
+    theme.apply(app, paths.get_theme_mode())
     app.setFont(QFont("Microsoft YaHei UI", 9))
     if os.path.isfile(paths.ICON):
         app.setWindowIcon(QIcon(paths.ICON))
-    paths.ensure_dirs()
 
     window = MainWindow()
     if "--page" in sys.argv:

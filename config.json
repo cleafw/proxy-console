@@ -20,6 +20,21 @@
     "https://daily-cloudcode-pa.googleapis.com",
     "https://oauth2.googleapis.com"
   ],
+  "chromeDownloadUrl": "https://github.com/Hibbiki/chromium-win64/releases",
+  "services": {
+    "integrity": {
+      "enabled": true
+    },
+    "codex": {
+      "enabled": false
+    },
+    "chatgpt": {
+      "enabled": false
+    },
+    "claude": {
+      "enabled": false
+    }
+  },
   "override": {
     "enabled": true,
     "targetPolicy": "AUTO",

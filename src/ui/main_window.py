@@ -6,24 +6,25 @@ import time
 from PyQt5.QtCore import Qt, QThreadPool, QTimer
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core import checks, paths
 from . import theme
 from .pages import (
-    DiagnosePage, LaunchPage, NodesPage, OverridePage, OverviewPage, SettingsPage,
+    DiagnosePage, NodesPage, OverridePage, OverviewPage, SettingsPage,
+    TargetsPage,
 )
-from .widgets import StatusDot, Task
+from .widgets import Badge, LogView, StatusDot, Task
 
 NAV = [
     ("overview", "◉", "总览", "代理链路、运行模式与分流状态一屏看清"),
-    ("override", "◈", "覆写", "全局扩展覆写配置：规则模式下国内直连，Gemini / Google 强制走代理"),
-    ("nodes", "◎", "节点", "实测节点延迟与 Google / Gemini 地区解锁并多组同步切换"),
-    ("launch", "▶", "启动", "带代理参数拉起 Antigravity"),
-    ("settings", "⚙", "设置", "端口、系统代理（保留绕过设置）、环境变量"),
-    ("diagnose", "✚", "诊断", "逐项检查端口、全局覆写、Gemini 解锁并生成报告"),
+    ("targets", "⬡", "目标", "地区完整性 / Codex / ChatGPT / Claude：测网络、应用或移除强制代理规则"),
+    ("override", "◈", "覆写", "全局扩展覆写：规则模式国内直连，按目标合并的域名强制走代理"),
+    ("nodes", "◎", "节点", "实测延迟与地区完整性 / Codex / ChatGPT / Claude 连通并多组同步切换"),
+    ("settings", "⚙", "设置", "外观主题、端口、系统代理（保留绕过设置）、环境变量"),
+    ("diagnose", "✚", "诊断", "逐项检查端口、全局覆写、多目标连通并生成报告"),
 ]
 
 
@@ -46,13 +47,20 @@ class MainWindow(QMainWindow):
             "config": {},
             "sysproxy": {"enable": False, "server": "", "port": None, "override": ""},
             "env": {},
-            "procs": {"antigravity": 0, "language_server": 0},
+            "procs": {
+                "clients": [],
+                "total": 0,
+                "antigravity": 0,
+                "language_server": 0,
+            },
             "override": None,
             "region": None,
+            "chrome": None,
             "issues": [],
         }
         settings = paths.load_settings()
         self.target_port = int(settings.get("port", paths.DEFAULT_PORT))
+        self.theme_mode = paths.get_theme_mode()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -70,9 +78,9 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.pages = {
             "overview": OverviewPage(self),
+            "targets": TargetsPage(self),
             "override": OverridePage(self),
             "nodes": NodesPage(self),
-            "launch": LaunchPage(self),
             "settings": SettingsPage(self),
             "diagnose": DiagnosePage(self),
         }
@@ -83,6 +91,7 @@ class MainWindow(QMainWindow):
 
         self.nav_buttons[0].setChecked(True)
         self._switch("overview")
+        self._sync_theme_button()
         self.refresh(deep=False)
         QTimer.singleShot(600, lambda: self.refresh(deep=True))
 
@@ -91,23 +100,23 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self):
         side = QFrame()
         side.setObjectName("Sidebar")
-        side.setFixedWidth(216)
+        side.setFixedWidth(228)
         box = QVBoxLayout(side)
-        box.setContentsMargins(16, 20, 16, 16)
-        box.setSpacing(6)
+        box.setContentsMargins(14, 18, 14, 14)
+        box.setSpacing(4)
 
         brand = QHBoxLayout()
         brand.setSpacing(10)
-        logo = QLabel("PC")
+        logo = QLabel("AI")
         logo.setObjectName("BrandLogo")
         logo.setAlignment(Qt.AlignCenter)
         logo.setFixedSize(40, 40)
         brand.addWidget(logo)
         names = QVBoxLayout()
         names.setSpacing(0)
-        title = QLabel("Proxy Console")
+        title = QLabel(paths.APP_NAME)
         title.setObjectName("BrandTitle")
-        sub = QLabel("Clash & Rule Override")
+        sub = QLabel(paths.APP_TAGLINE)
         sub.setObjectName("BrandSub")
         names.addWidget(title)
         names.addWidget(sub)
@@ -130,7 +139,7 @@ class MainWindow(QMainWindow):
             box.addWidget(btn)
 
         box.addStretch(1)
-        version = QLabel("v1.1 · Proxy Console")
+        version = QLabel("v1.2 · %s" % paths.APP_NAME_EN)
         version.setObjectName("Version")
         box.addWidget(version)
         return side
@@ -147,6 +156,7 @@ class MainWindow(QMainWindow):
         self.page_title.setObjectName("PageTitle")
         self.page_hint = QLabel("代理链路、运行模式与分流状态一屏看清")
         self.page_hint.setObjectName("PageHint")
+        self.page_hint.setWordWrap(True)
         left.addWidget(self.page_title)
         left.addWidget(self.page_hint)
         box.addLayout(left, 1)
@@ -155,27 +165,77 @@ class MainWindow(QMainWindow):
         self.dot_rules = StatusDot(theme.MUTED)
         self.dot_proxy = StatusDot(theme.MUTED)
         self.dot_region = StatusDot(theme.MUTED)
-        for text, dot in (
-            ("内核", self.dot_kernel),
-            ("覆写", self.dot_rules),
-            ("代理", self.dot_proxy),
-            ("Gemini", self.dot_region),
+        for text, tip, dot in (
+            ("内核", "Clash 内核", self.dot_kernel),
+            ("覆写", "全局扩展覆写", self.dot_rules),
+            ("代理", "系统代理", self.dot_proxy),
+            ("地区", "地区完整性（Gemini / Google）", self.dot_region),
         ):
-            wrap = QHBoxLayout()
-            wrap.setSpacing(6)
-            wrap.addWidget(dot)
+            wrap = QWidget()
+            wrap.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+            wl = QHBoxLayout(wrap)
+            wl.setContentsMargins(0, 0, 0, 0)
+            wl.setSpacing(4)
+            wl.addWidget(dot)
             label = QLabel(text)
             label.setObjectName("PageHint")
-            wrap.addWidget(label)
-            box.addLayout(wrap)
-            box.addSpacing(6)
+            label.setToolTip(tip)
+            wl.addWidget(label)
+            box.addWidget(wrap)
+            box.addSpacing(4)
+
+        self.btn_theme = QPushButton("亮色")
+        self.btn_theme.setObjectName("GhostBtn")
+        self.btn_theme.setCursor(Qt.PointingHandCursor)
+        self.btn_theme.setMinimumHeight(32)
+        self.btn_theme.setToolTip("切换亮色 / 暗色主题")
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        box.addWidget(self.btn_theme)
 
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.setObjectName("GhostBtn")
         self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.setMinimumHeight(32)
         self.btn_refresh.clicked.connect(lambda: self.refresh(deep=True))
         box.addWidget(self.btn_refresh)
         return bar
+
+    # ---------- 主题 ----------
+
+    def _sync_theme_button(self):
+        if self.theme_mode == "light":
+            self.btn_theme.setText("暗色")
+            self.btn_theme.setToolTip("切换到暗色主题")
+        else:
+            self.btn_theme.setText("亮色")
+            self.btn_theme.setToolTip("切换到亮色主题")
+
+    def _toggle_theme(self):
+        self.apply_theme("light" if self.theme_mode == "dark" else "dark")
+
+    def apply_theme(self, mode):
+        mode = "light" if str(mode).lower() == "light" else "dark"
+        self.theme_mode = mode
+        paths.save_settings({"theme": mode}, merge=True)
+        app = QApplication.instance()
+        theme.apply(app, mode)
+        self._sync_theme_button()
+        # 刷新 Badge / Log 的 inline 配色（Qt 视口不吃全局 QSS 时）
+        for page in self.pages.values():
+            if hasattr(page, "refresh_theme"):
+                page.refresh_theme()
+            for badge in page.findChildren(Badge):
+                badge.refresh_theme()
+            for log in page.findChildren(LogView):
+                log.refresh_theme()
+        if self.snap:
+            self._update_dots(self.snap)
+        settings = self.pages.get("settings")
+        if settings is not None and hasattr(settings, "theme_combo"):
+            idx = 0 if mode == "dark" else 1
+            settings.theme_combo.blockSignals(True)
+            settings.theme_combo.setCurrentIndex(idx)
+            settings.theme_combo.blockSignals(False)
 
     # ---------- 行为 ----------
 
@@ -195,17 +255,32 @@ class MainWindow(QMainWindow):
             self.pages["nodes"].reload()
         elif key == "override":
             self.pages["override"].reload_from_disk()
+        elif key == "targets":
+            self.pages["targets"]._refresh_checks()
 
-    def run_task(self, fn, on_done=None, on_error=None):
-        task = Task(fn)
+    def run_task(self, fn, on_done=None, on_error=None, on_progress=None):
+        task = Task(fn, report_progress=on_progress is not None)
         if on_done is not None:
             task.signals.done.connect(on_done)
+        if on_progress is not None:
+            task.signals.progress.connect(on_progress)
         task.signals.error.connect(on_error or (lambda msg: self.log("操作失败：" + msg)))
         task.signals.done.connect(self._task_finished)
         task.signals.error.connect(self._task_errored)
         self._tasks += 1
         self.btn_refresh.setEnabled(False)
         self.pool.start(task)
+
+    def goto_nodes_and_find(self):
+        """总览锁区时跳到节点页并触发「测合格并切换」。"""
+        for i, (key, *_rest) in enumerate(NAV):
+            if key == "nodes":
+                self.nav_buttons[i].setChecked(True)
+                break
+        page = self.pages.get("nodes")
+        if page is not None:
+            page._pending_find = True
+        self._switch("nodes")
 
     def _task_finished(self, _result):
         self._tasks = max(0, self._tasks - 1)
@@ -216,10 +291,8 @@ class MainWindow(QMainWindow):
         self._task_finished(None)
 
     def log(self, text):
-        line = "%s  %s" % (time.strftime("%H:%M:%S"), text)
-        page = self.pages.get("launch")
-        if page is not None and hasattr(page, "log"):
-            page.log.add(line)
+        # 操作结果已通过刷新与弹窗反馈；保留接口供各页调用
+        _ = "%s  %s" % (time.strftime("%H:%M:%S"), text)
 
     def refresh(self, deep=False):
         keep_region = self.snap.get("region")

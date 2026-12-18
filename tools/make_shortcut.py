@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""生成并校验桌面「Proxy Console.lnk」快捷方式，清理旧中文快捷方式并刷新桌面视图。"""
+"""生成并校验桌面「AI 代理工坊.lnk」快捷方式，兼容旧「Proxy Console.lnk」，清理更旧名称。"""
 import ctypes
 import os
 import shutil
@@ -19,7 +19,8 @@ MAIN = os.path.join(APP, "src", "main.py")
 ICON = os.path.join(APP, "assets", "icon.ico")
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
 OLD_NAMES = ("网络代理控制台.lnk", "Antigravity 免TUN代理.lnk")
-LNK = os.path.join(DESKTOP, "Proxy Console.lnk")
+LNK = os.path.join(DESKTOP, "AI 代理工坊.lnk")
+LEGACY_LNK = os.path.join(DESKTOP, "Proxy Console.lnk")
 
 
 def _notify_shell(deleted_paths=(), created_path=""):
@@ -66,9 +67,12 @@ try:
     link.SetArguments('"%s"' % MAIN)
     link.SetWorkingDirectory(APP)
     link.SetIconLocation(ICON, 0)
-    link.SetDescription("Proxy Console")
+    link.SetDescription("AI 代理工坊 · 通用 AI 代理网络测试与修改")
     link.SetShowCmd(1)
     link.QueryInterface(pythoncom.IID_IPersistFile).Save(LNK, 0)
+    # 同步刷新旧名快捷方式，避免桌面残留指向旧体验
+    if os.path.exists(LEGACY_LNK) or True:
+        link.QueryInterface(pythoncom.IID_IPersistFile).Save(LEGACY_LNK, 0)
 finally:
     pythoncom.CoUninitialize()
 

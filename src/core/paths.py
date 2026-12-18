@@ -9,7 +9,9 @@ import os
 import shutil
 import time
 
-APP_NAME = "Proxy Console"
+APP_NAME = "AI 代理工坊"
+APP_NAME_EN = "AI Proxy Studio"
+APP_TAGLINE = "Universal AI Proxy"
 
 CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(os.path.dirname(CORE_DIR))
@@ -79,6 +81,12 @@ VERIFY_URLS = list(CONFIG.get("verifyUrls", [
     "https://daily-cloudcode-pa.googleapis.com",
     "https://oauth2.googleapis.com",
 ]))
+# 未安装 Chrome 系时的下载占位（可在 config.json 覆盖 chromeDownloadUrl）
+CHROME_DOWNLOAD_URL = CONFIG.get(
+    "chromeDownloadUrl",
+    "https://github.com/Hibbiki/chromium-win64/releases",
+)
+DEFAULT_THEME = "dark"
 
 
 def ensure_dirs():
@@ -88,12 +96,26 @@ def ensure_dirs():
 def load_settings():
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def save_settings(data):
+def save_settings(data, merge=True):
+    """写入 GUI 偏好。默认与现有 settings 合并，避免只存 port 时冲掉 theme。"""
     ensure_dirs()
+    current = load_settings() if merge else {}
+    if not isinstance(current, dict):
+        current = {}
+    if isinstance(data, dict):
+        current.update(data)
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(current, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return current
+
+
+def get_theme_mode():
+    mode = str(load_settings().get("theme") or DEFAULT_THEME).lower()
+    return "light" if mode == "light" else "dark"

@@ -214,16 +214,34 @@ def switch_node(name):
     return True, "；".join(logs)
 
 
+def _unreachable_multi_res():
+    from . import targets as targets_mod
+    services = {
+        sid: {"id": sid, "ok": False, "detail": "节点不可达", "urls": {}}
+        for sid, _title in targets_mod.NODE_PROBE_COLUMNS
+    }
+    return {
+        "ok": False,
+        "services": services,
+        "required": targets_mod.required_probe_ids_for_switch(),
+        "gemini_restricted": False,
+        "code": 0,
+        "redirect": "",
+        "err": "节点超时",
+        "detail": "节点不可达",
+    }
+
+
 def test_nodes_batch(port, names):
-    """对候选节点逐个进行真实延迟 + Google/Gemini 地区解锁实测，测完自动恢复原节点选择。"""
+    """对候选节点逐个测延迟 + 多目标连通，测完自动恢复原节点选择。"""
+    from . import targets as targets_mod
+
     if not names:
         return []
 
-    # 1) 并发用内核 /delay 快速测真实连通延迟（不切全局出口）
     with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
         delays = dict(pool.map(lambda n: (n, clash_api.proxy_delay(n, timeout_ms=4000)), names))
 
-    # 2) 记录原策略组选择，准备逐个实测地区与 Gemini 可用性
     proxies_map = clash_api.proxies().get("proxies") or {}
     routing = clash_api.detect_routing_groups(proxies_map)
     sync_groups = routing["sync_groups"]
@@ -238,10 +256,7 @@ def test_nodes_batch(port, names):
         for name in names:
             delay = delays.get(name)
             if delay is None:
-                results.append((name, None, {
-                    "ok": False, "gemini_restricted": False, "code": 0,
-                    "redirect": "", "err": "节点超时", "detail": "节点不可达",
-                }))
+                results.append((name, None, _unreachable_multi_res()))
                 continue
 
             for g in sync_groups:
@@ -251,7 +266,7 @@ def test_nodes_batch(port, names):
                         clash_api.select(g, name)
                     except Exception:
                         pass
-            res = checks.region_test(port, timeout=6)
+            res = targets_mod.probe_exit_services(port, timeout=6)
             results.append((name, delay, res))
     finally:
         for g, orig in saved.items():
@@ -261,6 +276,173 @@ def test_nodes_batch(port, names):
                 pass
 
     return results
+
+
+# 地区名优先关键字（只影响探测顺序；合格性见 required_probe_ids_for_switch）
+_REGION_PRIORITY = (
+    "美国", "美國", "日本", "新加坡", "台湾", "台灣",
+    "US", "USA", "JP", "SG", "TW", "Japan", "Singapore", "Taiwan",
+)
+_MAX_REGION_PROBES = 12
+_TARGET_VALID = 3
+
+
+def _region_priority_key(name):
+    low = (name or "").lower()
+    for i, hint in enumerate(_REGION_PRIORITY):
+        if hint.lower() in low:
+            return i
+    return len(_REGION_PRIORITY)
+
+
+def _emit(progress_cb, payload):
+    if progress_cb:
+        try:
+            progress_cb(payload)
+        except Exception:
+            pass
+
+
+def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target_valid=None):
+    """测合格节点并切到延迟最低的合格出口。
+
+    策略：并发 /delay → 地区名优先 + 延迟升序 → 限量多目标实测 →
+    找到合格则多组同步切换；否则恢复原选择。
+
+    合格定义：地区完整性（Google+Gemini）必须通过；目标页已启用的
+    Codex / ChatGPT / Claude 也须通过。
+
+    返回 dict: ok / switched / msg / results / valid
+    """
+    from . import targets as targets_mod
+
+    names = [n for n in (names or []) if n]
+    max_probes = int(max_probes or _MAX_REGION_PROBES)
+    target_valid = int(target_valid or _TARGET_VALID)
+    empty = {
+        "ok": False, "switched": None, "msg": "没有可测节点",
+        "results": [], "valid": [],
+    }
+    if not names:
+        return empty
+
+    required = targets_mod.required_probe_ids_for_switch()
+    req_labels = []
+    for sid in required:
+        svc = targets_mod.get_service(sid) or {}
+        req_labels.append(svc.get("column") or svc.get("title") or sid)
+    req_txt = " + ".join(req_labels) or "地区完整性"
+
+    _emit(progress_cb, {
+        "phase": "delay",
+        "msg": "正在测延迟（%d 个候选）…" % len(names),
+        "total": len(names),
+    })
+
+    with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
+        delays = dict(pool.map(lambda n: (n, clash_api.proxy_delay(n, timeout_ms=4000)), names))
+
+    reachable = [(n, delays[n]) for n in names if delays.get(n) is not None]
+    unreachable = [n for n in names if delays.get(n) is None]
+    results = []
+    for n in unreachable:
+        res = _unreachable_multi_res()
+        results.append((n, None, res))
+        _emit(progress_cb, {"phase": "result", "name": n, "delay": None, "res": res})
+
+    if not reachable:
+        return {
+            "ok": False, "switched": None,
+            "msg": "候选节点全部超时，未找到合格出口",
+            "results": results, "valid": [],
+        }
+
+    reachable.sort(key=lambda item: (_region_priority_key(item[0]), item[1]))
+    probe_list = reachable[:max_probes]
+
+    proxies_map = clash_api.proxies().get("proxies") or {}
+    routing = clash_api.detect_routing_groups(proxies_map)
+    sync_groups = routing["sync_groups"]
+    saved = {}
+    for g in sync_groups:
+        now = (proxies_map.get(g) or {}).get("now")
+        if now:
+            saved[g] = now
+
+    valid = []
+    switched = None
+    switch_msg = ""
+    try:
+        total = len(probe_list)
+        for idx, (name, delay) in enumerate(probe_list, start=1):
+            _emit(progress_cb, {
+                "phase": "probe",
+                "index": idx,
+                "total": total,
+                "name": name,
+                "msg": "实测 %d/%d：%s（%s）" % (idx, total, name, req_txt),
+            })
+            for g in sync_groups:
+                members = (proxies_map.get(g) or {}).get("all") or []
+                if not members or name in members:
+                    try:
+                        clash_api.select(g, name)
+                    except Exception:
+                        pass
+            res = targets_mod.probe_exit_services(port, timeout=6)
+            results.append((name, delay, res))
+            _emit(progress_cb, {
+                "phase": "result", "name": name, "delay": delay, "res": res,
+            })
+            if res.get("ok"):
+                valid.append((name, delay, res))
+                if len(valid) >= target_valid:
+                    break
+
+        if not valid:
+            return {
+                "ok": False, "switched": None,
+                "msg": "未找到合格节点（已测 %d 个可达候选；合格需通过：%s），可改搜索词后重试"
+                       % (len(probe_list), req_txt),
+                "results": results, "valid": [],
+            }
+
+        valid.sort(key=lambda item: item[1] if item[1] is not None else 10 ** 9)
+        best_name, best_delay, _best_res = valid[0]
+        _emit(progress_cb, {
+            "phase": "switch",
+            "name": best_name,
+            "msg": "切换到合格节点：%s（%d ms）" % (best_name, best_delay or 0),
+        })
+        ok, switch_msg = switch_node(best_name)
+        if ok:
+            switched = best_name
+            saved = {}
+            return {
+                "ok": True,
+                "switched": switched,
+                "msg": "已切到合格节点 %s（%s ms）；共找到 %d 个合格（标准：%s）"
+                       % (best_name, best_delay if best_delay is not None else "?",
+                          len(valid), req_txt),
+                "results": results,
+                "valid": valid,
+            }
+        return {
+            "ok": False, "switched": None,
+            "msg": "找到合格节点 %s，但切换失败：%s" % (best_name, switch_msg),
+            "results": results, "valid": valid,
+        }
+    finally:
+        for g, orig in saved.items():
+            try:
+                clash_api.select(g, orig)
+            except Exception:
+                pass
+        _emit(progress_cb, {
+            "phase": "done",
+            "switched": switched,
+            "msg": switch_msg or "",
+        })
 
 
 def launch_antigravity(port, bypass=None, extra_args=None):
@@ -287,18 +469,43 @@ def launch_antigravity(port, bypass=None, extra_args=None):
     return True, "已启动 Antigravity（代理 %s）" % proxy
 
 
-def kill_antigravity():
+def kill_ai_client(client_id):
+    """按 AI 客户端进程表强制结束对应映像。返回 (ok, msg)。"""
+    meta = checks.get_ai_client(client_id)
+    if not meta:
+        return False, "未知客户端：%s" % client_id
     killed = 0
-    for image in ("Antigravity.exe", "language_server.exe"):
+    failed = []
+    for image in meta["images"]:
         try:
-            proc = subprocess.run(["taskkill", "/F", "/IM", image],
-                                  capture_output=True, timeout=15,
-                                  creationflags=CREATE_NO_WINDOW)
+            proc = subprocess.run(
+                ["taskkill", "/F", "/IM", image],
+                capture_output=True, timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
             if proc.returncode == 0:
                 killed += 1
+            else:
+                err = (proc.stderr or proc.stdout or b"").decode("mbcs", errors="ignore").strip()
+                # 128 = 进程未找到，不算失败
+                if proc.returncode != 128 and "not found" not in err.lower() and "没有找到" not in err:
+                    failed.append(image)
         except Exception:
-            pass
-    return killed > 0, "已结束相关进程（%d 类）" % killed
+            failed.append(image)
+    title = meta["title"]
+    if killed > 0:
+        msg = "已结束 %s 相关进程（%d 类映像）" % (title, killed)
+        if failed:
+            msg += "；部分未结束：%s" % "、".join(failed)
+        return True, msg
+    if failed:
+        return False, "结束 %s 失败：%s" % (title, "、".join(failed))
+    return False, "未找到正在运行的 %s 进程" % title
+
+
+def kill_antigravity():
+    """兼容旧调用：结束 Antigravity。"""
+    return kill_ai_client("antigravity")
 
 
 def repair(port, do_port=True, do_ipv6=True, do_sysproxy=True, do_env=True, do_override=True):
