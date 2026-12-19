@@ -232,12 +232,31 @@ def _unreachable_multi_res():
     }
 
 
-def test_nodes_batch(port, names):
-    """对候选节点逐个测延迟 + 多目标连通，测完自动恢复原节点选择。"""
+def _stopped(should_stop):
+    try:
+        return bool(should_stop and should_stop())
+    except Exception:
+        return False
+
+
+def test_nodes_batch(port, names, progress_cb=None, should_stop=None):
+    """对候选节点逐个测延迟 + 多目标连通，测完（或停止）后恢复原节点选择。
+
+    不限制数量：按 names 顺序一轮轮测完；should_stop() 为真则中断。
+    progress_cb 可收到 phase=delay/probe/result/done。
+    """
     from . import targets as targets_mod
 
     if not names:
-        return []
+        return {"results": [], "stopped": False, "tested": 0}
+
+    _emit(progress_cb, {
+        "phase": "delay",
+        "msg": "正在测延迟（%d 个）…" % len(names),
+        "total": len(names),
+    })
+    if _stopped(should_stop):
+        return {"results": [], "stopped": True, "tested": 0}
 
     with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
         delays = dict(pool.map(lambda n: (n, clash_api.proxy_delay(n, timeout_ms=4000)), names))
@@ -252,11 +271,25 @@ def test_nodes_batch(port, names):
             saved[g] = now
 
     results = []
+    stopped = False
     try:
-        for name in names:
+        total = len(names)
+        for idx, name in enumerate(names, start=1):
+            if _stopped(should_stop):
+                stopped = True
+                break
             delay = delays.get(name)
+            _emit(progress_cb, {
+                "phase": "probe",
+                "index": idx,
+                "total": total,
+                "name": name,
+                "msg": "实测 %d/%d：%s" % (idx, total, name),
+            })
             if delay is None:
-                results.append((name, None, _unreachable_multi_res()))
+                res = _unreachable_multi_res()
+                results.append((name, None, res))
+                _emit(progress_cb, {"phase": "result", "name": name, "delay": None, "res": res})
                 continue
 
             for g in sync_groups:
@@ -268,14 +301,25 @@ def test_nodes_batch(port, names):
                         pass
             res = targets_mod.probe_exit_services(port, timeout=6)
             results.append((name, delay, res))
+            _emit(progress_cb, {
+                "phase": "result", "name": name, "delay": delay, "res": res,
+            })
     finally:
         for g, orig in saved.items():
             try:
                 clash_api.select(g, orig)
             except Exception:
                 pass
+        _emit(progress_cb, {
+            "phase": "done",
+            "stopped": stopped,
+            "tested": len(results),
+            "total": len(names),
+            "msg": ("已停止：测完 %d/%d" % (len(results), len(names)))
+            if stopped else ("实测完成：%d 个" % len(results)),
+        })
 
-    return results
+    return {"results": results, "stopped": stopped, "tested": len(results)}
 
 
 # 地区名优先关键字（只影响探测顺序；合格性见 required_probe_ids_for_switch）
@@ -283,7 +327,6 @@ _REGION_PRIORITY = (
     "美国", "美國", "日本", "新加坡", "台湾", "台灣",
     "US", "USA", "JP", "SG", "TW", "Japan", "Singapore", "Taiwan",
 )
-_MAX_REGION_PROBES = 12
 _TARGET_VALID = 3
 
 
@@ -303,25 +346,29 @@ def _emit(progress_cb, payload):
             pass
 
 
-def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target_valid=None):
+def find_valid_and_switch(port, names, progress_cb=None, max_probes=None,
+                          target_valid=None, should_stop=None):
     """测合格节点并切到延迟最低的合格出口。
 
-    策略：并发 /delay → 地区名优先 + 延迟升序 → 限量多目标实测 →
-    找到合格则多组同步切换；否则恢复原选择。
+    策略：并发 /delay → 地区名优先 + 延迟升序 → 对可达节点逐个多目标实测（默认可测完全部）→
+    找到足够合格则切换；用户停止时若已有合格也会切到最优。
 
-    合格定义：地区完整性（Google+Gemini）必须通过；目标页已启用的
-    Codex / ChatGPT / Claude 也须通过。
+    max_probes=None 或 <=0：不限制数量。should_stop() 为真则中断。
 
-    返回 dict: ok / switched / msg / results / valid
+    返回 dict: ok / switched / msg / results / valid / stopped
     """
     from . import targets as targets_mod
 
     names = [n for n in (names or []) if n]
-    max_probes = int(max_probes or _MAX_REGION_PROBES)
+    # None / <=0 = 不截断；显式正数才限量（兼容旧调用）
+    if max_probes is None or int(max_probes) <= 0:
+        max_probes = None
+    else:
+        max_probes = int(max_probes)
     target_valid = int(target_valid or _TARGET_VALID)
     empty = {
         "ok": False, "switched": None, "msg": "没有可测节点",
-        "results": [], "valid": [],
+        "results": [], "valid": [], "stopped": False,
     }
     if not names:
         return empty
@@ -338,6 +385,11 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
         "msg": "正在测延迟（%d 个候选）…" % len(names),
         "total": len(names),
     })
+    if _stopped(should_stop):
+        return {
+            "ok": False, "switched": None, "msg": "已停止（尚未开始实测）",
+            "results": [], "valid": [], "stopped": True,
+        }
 
     with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
         delays = dict(pool.map(lambda n: (n, clash_api.proxy_delay(n, timeout_ms=4000)), names))
@@ -354,11 +406,11 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
         return {
             "ok": False, "switched": None,
             "msg": "候选节点全部超时，未找到合格出口",
-            "results": results, "valid": [],
+            "results": results, "valid": [], "stopped": False,
         }
 
     reachable.sort(key=lambda item: (_region_priority_key(item[0]), item[1]))
-    probe_list = reachable[:max_probes]
+    probe_list = reachable if max_probes is None else reachable[:max_probes]
 
     proxies_map = clash_api.proxies().get("proxies") or {}
     routing = clash_api.detect_routing_groups(proxies_map)
@@ -372,9 +424,13 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
     valid = []
     switched = None
     switch_msg = ""
+    stopped = False
     try:
         total = len(probe_list)
         for idx, (name, delay) in enumerate(probe_list, start=1):
+            if _stopped(should_stop):
+                stopped = True
+                break
             _emit(progress_cb, {
                 "phase": "probe",
                 "index": idx,
@@ -400,11 +456,17 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
                     break
 
         if not valid:
+            probed = sum(1 for _n, d, _r in results if d is not None)
+            if stopped:
+                msg = "已停止：尚未测到合格节点（已测可达 %d；标准：%s）" % (probed, req_txt)
+            else:
+                msg = (
+                    "未找到合格节点（已测可达 %d；合格需通过：%s），可改搜索词后重试"
+                    % (probed, req_txt)
+                )
             return {
-                "ok": False, "switched": None,
-                "msg": "未找到合格节点（已测 %d 个可达候选；合格需通过：%s），可改搜索词后重试"
-                       % (len(probe_list), req_txt),
-                "results": results, "valid": [],
+                "ok": False, "switched": None, "msg": msg,
+                "results": results, "valid": [], "stopped": stopped,
             }
 
         valid.sort(key=lambda item: item[1] if item[1] is not None else 10 ** 9)
@@ -418,19 +480,21 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
         if ok:
             switched = best_name
             saved = {}
+            prefix = "已停止并切到已测最优" if stopped else "已切到合格节点"
             return {
                 "ok": True,
                 "switched": switched,
-                "msg": "已切到合格节点 %s（%s ms）；共找到 %d 个合格（标准：%s）"
-                       % (best_name, best_delay if best_delay is not None else "?",
+                "msg": "%s %s（%s ms）；共找到 %d 个合格（标准：%s）"
+                       % (prefix, best_name, best_delay if best_delay is not None else "?",
                           len(valid), req_txt),
                 "results": results,
                 "valid": valid,
+                "stopped": stopped,
             }
         return {
             "ok": False, "switched": None,
             "msg": "找到合格节点 %s，但切换失败：%s" % (best_name, switch_msg),
-            "results": results, "valid": valid,
+            "results": results, "valid": valid, "stopped": stopped,
         }
     finally:
         for g, orig in saved.items():
@@ -441,6 +505,7 @@ def find_valid_and_switch(port, names, progress_cb=None, max_probes=None, target
         _emit(progress_cb, {
             "phase": "done",
             "switched": switched,
+            "stopped": stopped,
             "msg": switch_msg or "",
         })
 

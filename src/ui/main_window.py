@@ -252,7 +252,8 @@ class MainWindow(QMainWindow):
                 self.page_title.setText(title)
                 self.page_hint.setText(hint)
         if key == "nodes":
-            self.pages["nodes"].reload()
+            # 切回节点页保留已测延迟/完整性；仅首次或列表空时全量 reload
+            self.pages["nodes"].on_page_enter()
         elif key == "override":
             self.pages["override"].reload_from_disk()
         elif key == "targets":

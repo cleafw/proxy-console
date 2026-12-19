@@ -1289,8 +1289,10 @@ class NodesPage(QWidget):
         super().__init__()
         self.app = app
         self._all = []
+        self._results = {}  # name -> (delay, res)；切页后保留
         self._finding = False
         self._pending_find = False
+        self._stop_requested = False
         self._probe_cols = list(targets.NODE_PROBE_COLUMNS)  # [(id, title), ...]
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1310,14 +1312,20 @@ class NodesPage(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.btn_reload = button("刷新列表")
-        self.btn_reload.clicked.connect(self.reload)
+        self.btn_reload.clicked.connect(lambda: self.reload(preserve_results=False))
         actions.addWidget(self.btn_reload)
-        self.btn_test = button("实测可见项")
-        self.btn_test.clicked.connect(self._test_visible)
+        self.btn_test = button("实测全部")
+        self.btn_test.setToolTip("按当前表格（含搜索过滤）一轮轮测完全部节点；可随时停止")
+        self.btn_test.clicked.connect(self._test_all)
         actions.addWidget(self.btn_test)
         self.btn_find = button("测合格并切换", "primary")
+        self.btn_find.setToolTip("按延迟与地区优先测完全部可达节点，找到合格后切换；可随时停止")
         self.btn_find.clicked.connect(self.find_valid_and_switch)
         actions.addWidget(self.btn_find)
+        self.btn_stop = button("停止测试", "danger")
+        self.btn_stop.setVisible(False)
+        self.btn_stop.clicked.connect(self._request_stop)
+        actions.addWidget(self.btn_stop)
         self.btn_switch = button("切换到选中")
         self.btn_switch.clicked.connect(self._switch)
         actions.addWidget(self.btn_switch)
@@ -1342,16 +1350,31 @@ class NodesPage(QWidget):
             labels.append(svc.get("column") or svc.get("title") or sid)
         req_txt = " + ".join(labels) or "地区完整性"
         return (
-            "「测合格并切换」：优先测美/日/新/台可达节点（最多 12 个），"
-            "合格标准为「%s」全部通过，再切到延迟最低的；"
-            "「实测可见项」只测表格前 6 个，四列都会刷新。"
-            "Codex 列含 api.openai.com（与 Codex Cloud 合并）。"
+            "「实测全部」：当前列表一轮轮测完（不限 6/12）；「测合格并切换」同理测可达节点，"
+            "合格标准为「%s」全部通过后切到延迟最低的。测试中可点「停止测试」。"
+            "切到其它页再回来会保留已测结果。Codex 列含 api.openai.com。"
             % req_txt
         )
 
-    def reload(self):
+    def on_page_enter(self):
+        """切回本页：保留实测缓存；列表空则加载，否则只刷新出口文案。"""
         if self._finding:
             return
+        if not self._all:
+            self.reload(preserve_results=True)
+        else:
+            self._refresh_current_label()
+            # 搜索过滤下的表格若被别的逻辑清空，用缓存重绘
+            if self.table.rowCount() == 0 and self._all:
+                text = (self.search.text() or "").strip().lower()
+                names = [n for n in self._all if text in n.lower()] if text else list(self._all)
+                self._fill(names)
+
+    def reload(self, preserve_results=True):
+        if self._finding:
+            return
+        if not preserve_results:
+            self._results.clear()
         self.btn_reload.setEnabled(False)
 
         def work():
@@ -1378,6 +1401,8 @@ class NodesPage(QWidget):
             self.btn_reload.setEnabled(True)
             non_leaf = data.get("non_leaf") or set()
             self._all = [n for n in (data.get("all") or []) if _is_node(n, non_leaf)]
+            # 丢掉已不在列表里的缓存
+            self._results = {k: v for k, v in self._results.items() if k in set(self._all)}
             sync_str = " / ".join(pretty(g) for g in (data.get("sync_groups") or []))
             self.current.setText(
                 "当前出口：%s → %s（同步组：%s）"
@@ -1404,10 +1429,23 @@ class NodesPage(QWidget):
             item.setData(Qt.UserRole, name)
             item.setToolTip(name)
             self.table.setItem(r, 0, item)
-            self.table.setItem(r, 1, _cell("—"))
-            for i, (_sid, _title) in enumerate(self._probe_cols):
-                self.table.setItem(r, 2 + i, _probe_status_cell(None))
-        self.hint.setText("共 %d 个节点。%s" % (len(names), self._default_hint()))
+            cached = self._results.get(name)
+            if cached:
+                self.table.setItem(r, 1, _cell("—"))
+                for i, (_sid, _title) in enumerate(self._probe_cols):
+                    self.table.setItem(r, 2 + i, _probe_status_cell(None))
+            else:
+                self.table.setItem(r, 1, _cell("—"))
+                for i, (_sid, _title) in enumerate(self._probe_cols):
+                    self.table.setItem(r, 2 + i, _probe_status_cell(None))
+        # 统一用缓存回填，避免切页/过滤丢结果
+        for name in names:
+            cached = self._results.get(name)
+            if cached:
+                self._apply_node_result(name, cached[0], cached[1], store=False)
+        cached_n = sum(1 for n in names if n in self._results)
+        extra = "已缓存实测 %d 个。" % cached_n if cached_n else ""
+        self.hint.setText("共 %d 个节点。%s%s" % (len(names), extra, self._default_hint()))
 
     def _filter(self, text):
         if self._finding:
@@ -1424,9 +1462,6 @@ class NodesPage(QWidget):
                 names.append(item.data(Qt.UserRole) or item.text())
         return names
 
-    def _visible_names(self, limit=6):
-        return self._table_names()[:limit]
-
     def _row_of(self):
         mapping = {}
         for r in range(self.table.rowCount()):
@@ -1435,7 +1470,9 @@ class NodesPage(QWidget):
                 mapping[item.data(Qt.UserRole) or item.text()] = r
         return mapping
 
-    def _apply_node_result(self, name, delay, res):
+    def _apply_node_result(self, name, delay, res, store=True):
+        if store and name:
+            self._results[name] = (delay, res or {})
         r = self._row_of().get(name)
         if r is None:
             return
@@ -1443,10 +1480,10 @@ class NodesPage(QWidget):
         d_cell.setForeground(QColor(theme.ACCENT if delay is not None else theme.DANGER))
         self.table.setItem(r, 1, d_cell)
 
-        services = res.get("services") or {}
+        services = (res or {}).get("services") or {}
         for i, (sid, _title) in enumerate(self._probe_cols):
             svc = services.get(sid)
-            if svc is None and sid == "integrity" and ("google_ok" in res or "detail" in res):
+            if svc is None and sid == "integrity" and ("google_ok" in (res or {}) or "detail" in (res or {})):
                 # 兼容旧单测结果结构
                 ok = res.get("ok")
                 detail = res.get("detail") or ""
@@ -1458,24 +1495,42 @@ class NodesPage(QWidget):
                     detail = "Google 探测被重定向到受限地区页"
                 self.table.setItem(r, 2 + i, _probe_status_cell(ok, detail))
             elif svc is None:
-                self.table.setItem(r, 2 + i, _probe_status_cell(False, res.get("detail") or "未测"))
+                self.table.setItem(r, 2 + i, _probe_status_cell(False, (res or {}).get("detail") or "未测"))
             else:
                 self.table.setItem(
                     r, 2 + i,
                     _probe_status_cell(bool(svc.get("ok")), svc.get("detail") or ""),
                 )
 
-    def _set_finding(self, busy, progress_text=None):
+    def _request_stop(self):
+        self._stop_requested = True
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("正在停止…")
+        self.hint.setText("已请求停止，完成当前节点后结束…")
+
+    def _set_finding(self, busy, active="find", progress_text=None):
         self._finding = busy
         self.btn_find.setEnabled(not busy)
         self.btn_test.setEnabled(not busy)
         self.btn_switch.setEnabled(not busy)
         self.btn_reload.setEnabled(not busy)
         self.search.setEnabled(not busy)
+        self.btn_stop.setVisible(busy)
+        self.btn_stop.setEnabled(busy)
+        self.btn_stop.setText("停止测试")
         if busy:
-            self.btn_find.setText(progress_text or "测合格中…")
+            self._stop_requested = False
+            self._finding_active = active
+            label = progress_text or ("测合格中…" if active == "find" else "实测中…")
+            if active == "find":
+                self.btn_find.setText(label)
+            else:
+                self.btn_test.setText(label)
         else:
+            self._stop_requested = False
+            self._finding_active = None
             self.btn_find.setText("测合格并切换")
+            self.btn_test.setText("实测全部")
 
     def find_valid_and_switch(self, after_reload=False):
         """测当前列表（有搜索则仅过滤结果）中的合格节点，并切到最优。"""
@@ -1485,18 +1540,23 @@ class NodesPage(QWidget):
         if not names and not after_reload:
             # 从总览跳入时列表可能尚未刷完：先 reload，完成后再测
             self._pending_find = True
-            self.reload()
+            self.reload(preserve_results=True)
             return
         if not names:
             self.app.log("没有可测节点，请先刷新列表或调整搜索")
             return
         port = int(self.app.snap.get("kernel", {}).get("port") or paths.DEFAULT_PORT)
 
-        self._set_finding(True, "测延迟中…")
-        self.hint.setText("正在测合格节点（候选 %d 个）…" % len(names))
+        self._set_finding(True, active="find", progress_text="测延迟中…")
+        self.hint.setText("正在测合格节点（候选 %d 个，可停止）…" % len(names))
 
         def work(progress_emit):
-            return actions.find_valid_and_switch(port, names, progress_cb=progress_emit)
+            return actions.find_valid_and_switch(
+                port, names,
+                progress_cb=progress_emit,
+                max_probes=None,
+                should_stop=lambda: self._stop_requested,
+            )
 
         def on_progress(payload):
             if not isinstance(payload, dict):
@@ -1526,16 +1586,16 @@ class NodesPage(QWidget):
             ok = bool(result.get("ok"))
             msg = result.get("msg") or ""
             self.app.log(("✔ " if ok else "✘ ") + msg)
-            self.hint.setText(msg + "　表格中绿色为合格，可再「切换到选中」改选。")
-            if not ok:
+            self.hint.setText(msg + "　已测结果会保留；可再「切换到选中」改选。")
+            if not ok and not result.get("stopped"):
                 QMessageBox.warning(self, "未切到合格节点", msg or "未找到合格节点")
             # 保留表格实测标记，只刷新出口文案与总览
             self._refresh_current_label()
             self.app.refresh(deep=True)
             running = checks.running_ai_clients(self.app.snap.get("procs") or {})
             if ok and running:
-                names = "、".join(c["title"] for c in running)
-                self.app.log("提示：%s 已在运行，建议退出后再开以应用新出口" % names)
+                titles = "、".join(c["title"] for c in running)
+                self.app.log("提示：%s 已在运行，建议退出后再开以应用新出口" % titles)
 
         def failed(err):
             self._set_finding(False)
@@ -1569,32 +1629,69 @@ class NodesPage(QWidget):
 
         self.app.run_task(work, done)
 
-    def _test_visible(self):
+    def _test_all(self):
+        """按当前表格一轮轮测完全部节点（可停止）。"""
         if self._finding:
             return
         port = int(self.app.snap.get("kernel", {}).get("port") or paths.DEFAULT_PORT)
-        names = self._visible_names(limit=6)
+        names = self._table_names()
         if not names:
+            self.app.log("没有可测节点，请先刷新列表")
             return
-        self.btn_test.setEnabled(False)
-        self.btn_test.setText("实测中…")
+        self._set_finding(True, active="test", progress_text="测延迟中…")
+        self.hint.setText("正在实测全部 %d 个节点（可停止）…" % len(names))
 
-        def work():
-            return actions.test_nodes_batch(port, names)
+        def work(progress_emit):
+            return actions.test_nodes_batch(
+                port, names,
+                progress_cb=progress_emit,
+                should_stop=lambda: self._stop_requested,
+            )
 
-        def done(results):
-            self.btn_test.setEnabled(True)
-            self.btn_test.setText("实测可见项")
-            for name, delay, res in results:
-                self._apply_node_result(name, delay, res)
-            self.app.log("节点实测完成：%d 个（已恢复原节点选择）" % len(results))
+        def on_progress(payload):
+            if not isinstance(payload, dict):
+                return
+            phase = payload.get("phase")
+            msg = payload.get("msg") or ""
+            if phase == "delay":
+                self.btn_test.setText("测延迟中…")
+                if msg:
+                    self.hint.setText(msg)
+            elif phase == "probe":
+                idx = payload.get("index") or 0
+                total = payload.get("total") or 0
+                self.btn_test.setText("实测 %d/%d…" % (idx, total) if total else "实测中…")
+                if msg:
+                    self.hint.setText(msg)
+            elif phase == "result":
+                self._apply_node_result(
+                    payload.get("name"), payload.get("delay"), payload.get("res") or {},
+                )
 
-        def failed(msg):
-            self.btn_test.setEnabled(True)
-            self.btn_test.setText("实测可见项")
-            self.app.log("实测失败：" + msg)
+        def done(payload):
+            self._set_finding(False)
+            if isinstance(payload, dict):
+                results = payload.get("results") or []
+                stopped = bool(payload.get("stopped"))
+                msg = payload.get("msg") or (
+                    "已停止：测完 %d/%d" % (len(results), len(names))
+                    if stopped else
+                    "节点实测完成：%d 个（已恢复原节点选择）" % len(results)
+                )
+            else:
+                # 兼容旧返回 list
+                results = payload or []
+                for name, delay, res in results:
+                    self._apply_node_result(name, delay, res)
+                msg = "节点实测完成：%d 个（已恢复原节点选择）" % len(results)
+            self.hint.setText(msg + "　切页后结果会保留。")
+            self.app.log(msg)
 
-        self.app.run_task(work, done, failed)
+        def failed(err):
+            self._set_finding(False)
+            self.app.log("实测失败：" + err)
+
+        self.app.run_task(work, done, failed, on_progress=on_progress)
 
     def _switch(self):
         if self._finding:
@@ -1610,7 +1707,8 @@ class NodesPage(QWidget):
         def done(result):
             ok, msg = result
             self.app.log(("✔ " if ok else "✘ ") + msg)
-            self.reload()
+            # 保留实测缓存，只刷新列表成员与出口
+            self.reload(preserve_results=True)
             self.app.refresh(deep=True)
 
         self.app.run_task(lambda: actions.switch_node(name), done)
